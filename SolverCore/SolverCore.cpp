@@ -203,6 +203,181 @@ bool findJsonStringFieldAfter(const std::string& json, const std::string& anchor
     return false;
 }
 
+size_t findJsonField(const std::string& json, const std::string& fieldName) {
+    int depth = 0;
+    for (size_t pos = 0; pos < json.size(); ++pos) {
+        char c = json[pos];
+        if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+        } else if (c == '"') {
+            std::string field;
+            size_t endPos = 0;
+            if (!extractJsonStringAt(json, pos, field, endPos)) {
+                return std::string::npos;
+            }
+            pos = endPos - 1;
+            if (depth != 1 || field != fieldName) {
+                continue;
+            }
+            while (endPos < json.size() && std::isspace(static_cast<unsigned char>(json[endPos]))) {
+                ++endPos;
+            }
+            if (endPos >= json.size() || json[endPos++] != ':') {
+                continue;
+            }
+            while (endPos < json.size() && std::isspace(static_cast<unsigned char>(json[endPos]))) {
+                ++endPos;
+            }
+            return endPos;
+        }
+    }
+    return std::string::npos;
+}
+
+bool extractTypedResponseText(const std::string& json, std::string& outValue, const std::string& partType) {
+    size_t statusPos = findJsonField(json, "status");
+    if (statusPos != std::string::npos) {
+        std::string status;
+        size_t endPos = 0;
+        if (!extractJsonStringAt(json, statusPos, status, endPos) || status != "completed") {
+            return false;
+        }
+    }
+    size_t startPos = findJsonField(json, "output");
+    if (startPos == std::string::npos || startPos >= json.size() || json[startPos] != '[') {
+        return false;
+    }
+
+    struct ResponsePart {
+        std::string type;
+        std::string text;
+        std::string children;
+    };
+    std::vector<ResponsePart> parts;
+    std::string text;
+    int arrayDepth = 0;
+    for (size_t pos = startPos; pos < json.size(); ++pos) {
+        char c = json[pos];
+        if (c == '[') {
+            ++arrayDepth;
+        } else if (c == ']') {
+            if (--arrayDepth == 0) {
+                outValue = std::move(text);
+                return parts.empty() && !outValue.empty();
+            }
+        } else if (c == '{') {
+            parts.emplace_back();
+        } else if (c == '}') {
+            if (parts.empty()) {
+                return false;
+            }
+            ResponsePart part = std::move(parts.back());
+            parts.pop_back();
+            if (part.type == partType) part.children = part.text;
+            if ((partType == "output_text" && part.type == "reasoning") ||
+                (partType == "summary_text" && part.type == "message")) part.children.clear();
+            if (!parts.empty()) parts.back().children += part.children;
+            else if ((partType == "output_text" && part.type == "message") ||
+                     (partType == "summary_text" && part.type == "reasoning")) text += part.children;
+        } else if (c == '"') {
+            std::string field;
+            size_t endPos = 0;
+            if (!extractJsonStringAt(json, pos, field, endPos)) {
+                return false;
+            }
+            pos = endPos - 1;
+            if (parts.empty() || (field != "type" && field != "text")) {
+                continue;
+            }
+            size_t valuePos = endPos;
+            while (valuePos < json.size() && std::isspace(static_cast<unsigned char>(json[valuePos]))) {
+                ++valuePos;
+            }
+            if (valuePos >= json.size() || json[valuePos++] != ':') {
+                continue;
+            }
+            while (valuePos < json.size() && std::isspace(static_cast<unsigned char>(json[valuePos]))) {
+                ++valuePos;
+            }
+            std::string value;
+            if (extractJsonStringAt(json, valuePos, value, endPos)) {
+                if (field == "type") parts.back().type = std::move(value);
+                else parts.back().text = std::move(value);
+                pos = endPos - 1;
+            }
+        }
+    }
+    return false;
+}
+
+bool extractResponseText(const std::string& json, std::string& outValue) {
+    return extractTypedResponseText(json, outValue, "output_text");
+}
+
+std::string jsonObjectAt(const std::string& json, size_t start) {
+    if (start >= json.size() || json[start] != '{') return "";
+    int depth = 0;
+    for (size_t pos = start; pos < json.size(); ++pos) {
+        if (json[pos] == '"') {
+            std::string value;
+            size_t end = 0;
+            if (!extractJsonStringAt(json, pos, value, end)) return "";
+            pos = end - 1;
+        } else if (json[pos] == '{') {
+            ++depth;
+        } else if (json[pos] == '}' && --depth == 0) {
+            return json.substr(start, pos - start + 1);
+        }
+    }
+    return "";
+}
+
+struct ResponseStream {
+    std::string pending;
+    std::string data;
+    std::string response;
+    std::string error;
+    YsProgress progress = nullptr;
+
+    void dispatch() {
+        std::string type;
+        size_t end = 0;
+        extractJsonStringAt(data, findJsonField(data, "type"), type, end);
+        if (type == "response.reasoning_summary_text.delta" && progress) {
+            std::string delta;
+            if (extractJsonStringAt(data, findJsonField(data, "delta"), delta, end)) {
+                progress("summary_delta", delta.c_str());
+            }
+        } else if (type == "response.completed") {
+            response = jsonObjectAt(data, findJsonField(data, "response"));
+        } else if (type == "response.failed" || type == "response.incomplete" || type == "error") {
+            error = "Response stream did not complete";
+            std::string message;
+            if (findJsonStringFieldAfter(data, "", "message", message)) error += ": " + message;
+        }
+        data.clear();
+    }
+
+    void append(const std::string& chunk) {
+        pending += chunk;
+        size_t end;
+        while ((end = pending.find('\n')) != std::string::npos) {
+            std::string line = pending.substr(0, end);
+            pending.erase(0, end + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) {
+                if (!data.empty()) dispatch();
+            } else if (line.rfind("data:", 0) == 0) {
+                size_t start = line.size() > 5 && line[5] == ' ' ? 6 : 5;
+                if (!data.empty()) data += '\n';
+                data += line.substr(start);
+            }
+        }
+    }
+};
+
 std::string stripMarkdownFences(std::string text) {
     auto trim = [](std::string& s) {
         while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
@@ -225,6 +400,7 @@ std::string stripMarkdownFences(std::string text) {
 
 struct HttpResponse {
     int statusCode = 0;
+    DWORD winError = 0;
     std::string body;
     std::string error;
 };
@@ -234,7 +410,9 @@ HttpResponse executeHttp(
     const std::string& url,
     const std::vector<std::wstring>& headers,
     const std::string& body,
-    int receiveTimeoutMs = 120000) {
+    int receiveTimeoutMs = 120000,
+    const wchar_t* userAgent = L"YandexUchebnikSolver/1.0",
+    YsProgress progress = nullptr) {
     HttpResponse result;
     std::wstring wUrl = utf8ToWide(url);
 
@@ -246,15 +424,18 @@ HttpResponse executeHttp(
     uc.dwHostNameLength = sizeof(hostBuf) / sizeof(wchar_t);
     uc.lpszUrlPath = pathBuf;
     uc.dwUrlPathLength = sizeof(pathBuf) / sizeof(wchar_t);
+    uc.dwExtraInfoLength = static_cast<DWORD>(-1);
 
     if (!WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc)) {
+        result.winError = GetLastError();
         result.error = "Invalid URL: " + url;
         return result;
     }
 
-    HINTERNET hSession = WinHttpOpen(L"YandexUchebnikSolver/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSession = WinHttpOpen(userAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
+        result.winError = GetLastError();
         result.error = "WinHttpOpen failed";
         return result;
     }
@@ -263,6 +444,7 @@ HttpResponse executeHttp(
 
     HINTERNET hConnect = WinHttpConnect(hSession, hostBuf, uc.nPort, 0);
     if (!hConnect) {
+        result.winError = GetLastError();
         WinHttpCloseHandle(hSession);
         result.error = "WinHttpConnect failed";
         return result;
@@ -270,14 +452,20 @@ HttpResponse executeHttp(
 
     DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
     std::wstring wMethod = utf8ToWide(method);
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, wMethod.c_str(), pathBuf, nullptr,
+    std::wstring requestPath(pathBuf, uc.dwUrlPathLength);
+    if (uc.lpszExtraInfo && uc.dwExtraInfoLength) requestPath.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, wMethod.c_str(), requestPath.c_str(), nullptr,
                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!hRequest) {
+        result.winError = GetLastError();
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
         result.error = "WinHttpOpenRequest failed";
         return result;
     }
+
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
     for (const auto& h : headers) {
         WinHttpAddRequestHeaders(hRequest, h.c_str(), static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
@@ -289,6 +477,7 @@ HttpResponse executeHttp(
     if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0) ||
         !WinHttpReceiveResponse(hRequest, nullptr)) {
         DWORD err = GetLastError();
+        result.winError = err;
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
@@ -302,16 +491,44 @@ HttpResponse executeHttp(
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
     result.statusCode = static_cast<int>(status);
 
+    wchar_t contentType[256]{};
+    DWORD contentTypeSize = sizeof(contentType);
+    WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
+                        contentType, &contentTypeSize, WINHTTP_NO_HEADER_INDEX);
+    bool streaming = std::wstring(contentType).find(L"text/event-stream") != std::wstring::npos;
+    ResponseStream stream;
+    stream.progress = progress;
+    size_t totalBytes = 0;
     DWORD avail = 0;
-    while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+    for (;;) {
+        if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+            result.winError = GetLastError();
+            result.error = "HTTP read failed (WinHTTP error " + std::to_string(result.winError) + ")";
+            break;
+        }
+        if (avail == 0) break;
+        if (totalBytes + avail > 8 * 1024 * 1024) {
+            result.error = "API response exceeds 8 MB";
+            break;
+        }
         std::string chunk(avail, '\0');
         DWORD readBytes = 0;
         if (WinHttpReadData(hRequest, &chunk[0], avail, &readBytes) && readBytes > 0) {
             chunk.resize(readBytes);
-            result.body += chunk;
+            totalBytes += readBytes;
+            if (streaming) stream.append(chunk);
+            else result.body += chunk;
         } else {
+            result.winError = GetLastError();
+            result.error = "HTTP read failed (WinHTTP error " + std::to_string(result.winError) + ")";
             break;
         }
+    }
+    if (streaming) {
+        stream.append("\n\n");
+        result.body = stream.response;
+        if (result.error.empty()) result.error = stream.error;
+        if (result.error.empty() && result.body.empty()) result.error = "Response stream did not complete";
     }
 
     WinHttpCloseHandle(hRequest);
@@ -325,6 +542,18 @@ std::string normalizeBaseUrl(std::string url) {
         url.pop_back();
     }
     return url;
+}
+
+bool isXingchiUrl(const std::string& url) {
+    size_t hostStart = url.find("://");
+    if (hostStart == std::string::npos) {
+        return false;
+    }
+    hostStart += 3;
+    size_t hostEnd = url.find_first_of("/:?#", hostStart);
+    std::string host = url.substr(hostStart, hostEnd - hostStart);
+    std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) { return std::tolower(c); });
+    return host == "api.xingchiapi.com";
 }
 
 }
@@ -349,7 +578,7 @@ SOLVER_API int ys_http_get(const char* url, char* outBuf, int outBufSize) {
     return 0;
 }
 
-SOLVER_API int ys_solve_task_vision(
+SOLVER_API int ys_solve_task_observed(
     const char* provider,
     const char* baseUrl,
     const char* apiKey,
@@ -359,7 +588,8 @@ SOLVER_API int ys_solve_task_vision(
     const char* imageBase64Utf8,
     double temperature,
     char* outBuf,
-    int outBufSize) {
+    int outBufSize,
+    YsProgress progress) {
     std::string prov = provider ? provider : "openai";
     std::string base = normalizeBaseUrl(baseUrl ? baseUrl : "");
     std::string key = apiKey ? apiKey : "";
@@ -383,12 +613,14 @@ SOLVER_API int ys_solve_task_vision(
     std::string endpoint;
     std::string textPayload;
     std::string visionPayload;
+    bool useResponses = false;
+    bool codexClient = false;
     std::vector<std::wstring> headers;
     headers.push_back(L"Content-Type: application/json; charset=utf-8");
 
     std::string sysPrompt =
         "You solve Russian school interactive tasks from Yandex Uchebnik. "
-        "Return ONLY valid JSON without markdown or explanations matching the requested schema.";
+        "Return ONLY valid JSON without markdown matching the requested schema.";
     if (!extraSys.empty()) {
         sysPrompt += "\n" + extraSys;
     }
@@ -412,34 +644,84 @@ SOLVER_API int ys_solve_task_vision(
         if (base.empty()) {
             base = "https://api.openai.com/v1";
         }
-        endpoint = base + "/chat/completions";
+        codexClient = isXingchiUrl(base);
+        useResponses = codexClient || base.ends_with("/responses");
         if (!key.empty()) {
             headers.push_back(L"Authorization: Bearer " + utf8ToWide(key));
         }
-        headers.push_back(L"HTTP-Referer: https://education.yandex.ru");
-        headers.push_back(L"X-Title: YandexUchebnikSolver");
-        textPayload = "{\"model\":\"" + escapeJsonString(mdl) +
-                      "\",\"temperature\":" + tempStr +
-                      ",\"messages\":[{\"role\":\"system\",\"content\":\"" +
-                      escapeJsonString(sysPrompt) + "\"},{\"role\":\"user\",\"content\":\"" +
-                      escapeJsonString(prompt) + "\"}]}";
-        if (!imgB64.empty()) {
-            visionPayload = "{\"model\":\"" + escapeJsonString(mdl) +
-                            "\",\"temperature\":" + tempStr +
-                            ",\"messages\":[{\"role\":\"system\",\"content\":\"" +
-                            escapeJsonString(sysPrompt) +
-                            "\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" +
-                            escapeJsonString(prompt) +
-                            "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64," +
-                            escapeJsonString(imgB64) + "\"}}]}]}";
+        if (useResponses) {
+            if (base.ends_with("/chat/completions")) {
+                base.resize(base.size() - std::strlen("/chat/completions"));
+            }
+            endpoint = base.ends_with("/responses") ? base : base + "/responses";
+            headers.push_back(progress ? L"Accept: text/event-stream, application/json" : L"Accept: application/json");
+            if (codexClient) {
+                headers.push_back(L"originator: codex_cli_rs");
+            }
+            std::string request = "{\"model\":\"" + escapeJsonString(mdl) +
+                                  "\",\"store\":false,\"stream\":" + (progress ? "true,\"reasoning\":{\"summary\":\"auto\"}" : "false");
+            if (!codexClient) {
+                request += ",\"temperature\":" + tempStr;
+            }
+            request += ",\"instructions\":\"" + escapeJsonString(sysPrompt) +
+                       "\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"" +
+                       escapeJsonString(prompt) + "\"}";
+            textPayload = request + "]}]}";
+            if (!imgB64.empty()) {
+                visionPayload = request + ",{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64," +
+                                escapeJsonString(imgB64) + "\"}]}]}";
+            }
+        } else {
+            endpoint = base.ends_with("/chat/completions") ? base : base + "/chat/completions";
+            headers.push_back(L"HTTP-Referer: https://education.yandex.ru");
+            headers.push_back(L"X-Title: YandexUchebnikSolver");
+            textPayload = "{\"model\":\"" + escapeJsonString(mdl) +
+                          "\",\"temperature\":" + tempStr +
+                          ",\"messages\":[{\"role\":\"system\",\"content\":\"" +
+                          escapeJsonString(sysPrompt) + "\"},{\"role\":\"user\",\"content\":\"" +
+                          escapeJsonString(prompt) + "\"}]}";
+            if (!imgB64.empty()) {
+                visionPayload = "{\"model\":\"" + escapeJsonString(mdl) +
+                                "\",\"temperature\":" + tempStr +
+                                ",\"messages\":[{\"role\":\"system\",\"content\":\"" +
+                                escapeJsonString(sysPrompt) +
+                                "\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" +
+                                escapeJsonString(prompt) +
+                                "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64," +
+                                escapeJsonString(imgB64) + "\"}}]}]}";
+            }
         }
     }
 
+    const wchar_t* userAgent = codexClient ? L"codex_cli_rs" : L"YandexUchebnikSolver/1.0";
+    auto send = [&](const std::string& payload, int timeout) {
+        if (progress) progress("request", endpoint.c_str());
+        ULONGLONG started = GetTickCount64();
+        HttpResponse response = executeHttp("POST", endpoint, headers, payload, timeout, userAgent, progress);
+        if (progress) {
+            std::string diagnostic = "{\"status\":" + std::to_string(response.statusCode) +
+                ",\"milliseconds\":" + std::to_string(GetTickCount64() - started) +
+                ",\"winError\":" + std::to_string(response.winError) + "}";
+            progress("http_complete", diagnostic.c_str());
+        }
+        return response;
+    };
     HttpResponse resp = imgB64.empty()
-        ? executeHttp("POST", endpoint, headers, textPayload, 45000)
-        : executeHttp("POST", endpoint, headers, visionPayload, 20000);
-    if (!imgB64.empty() && (!resp.error.empty() || resp.statusCode == 400 || resp.statusCode == 422)) {
-        resp = executeHttp("POST", endpoint, headers, textPayload, 45000);
+        ? send(textPayload, 120000)
+        : send(visionPayload, 120000);
+    if (useResponses && progress && (resp.statusCode == 400 || resp.statusCode == 422) &&
+        (resp.body.find("summary") != std::string::npos || resp.body.find("reasoning") != std::string::npos)) {
+        progress("stage", "summary_unsupported");
+        for (std::string* payload : { &textPayload, &visionPayload }) {
+            std::string option = ",\"reasoning\":{\"summary\":\"auto\"}";
+            size_t pos = payload->find(option);
+            if (pos != std::string::npos) payload->erase(pos, option.size());
+        }
+        resp = send(imgB64.empty() ? textPayload : visionPayload, 120000);
+    }
+    if (!imgB64.empty() && (resp.statusCode == 400 || resp.statusCode == 422)) {
+        if (progress) progress("stage", "text_retry");
+        resp = send(textPayload, 120000);
     }
     if (!resp.error.empty()) {
         writeOutput(resp.error, outBuf, outBufSize);
@@ -460,17 +742,35 @@ SOLVER_API int ys_solve_task_vision(
     bool ok = false;
     if (prov == "gemini") {
         ok = findJsonStringFieldAfter(resp.body, "\"candidates\"", "text", content);
+    } else if (useResponses) {
+        ok = extractResponseText(resp.body, content);
+        if (progress) {
+            std::string summary;
+            if (extractTypedResponseText(resp.body, summary, "summary_text")) progress("summary", summary.c_str());
+        }
     } else {
         ok = findJsonStringFieldAfter(resp.body, "\"choices\"", "content", content);
     }
 
     if (!ok || content.empty()) {
-        writeOutput("Failed to parse LLM response: " + resp.body, outBuf, outBufSize);
+        writeOutput("Failed to parse LLM response: missing completed answer", outBuf, outBufSize);
         return -1;
     }
 
+    if (content.size() >= static_cast<size_t>(outBufSize)) {
+        writeOutput("API answer exceeds output buffer", outBuf, outBufSize);
+        return -1;
+    }
     writeOutput(stripMarkdownFences(content), outBuf, outBufSize);
     return 0;
+}
+
+SOLVER_API int ys_solve_task_vision(
+    const char* provider, const char* baseUrl, const char* apiKey, const char* model,
+    const char* systemPromptUtf8, const char* promptUtf8, const char* imageBase64Utf8,
+    double temperature, char* outBuf, int outBufSize) {
+    return ys_solve_task_observed(provider, baseUrl, apiKey, model, systemPromptUtf8,
+        promptUtf8, imageBase64Utf8, temperature, outBuf, outBufSize, nullptr);
 }
 
 SOLVER_API int ys_solve_task_ex(

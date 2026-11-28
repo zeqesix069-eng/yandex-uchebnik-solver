@@ -70,7 +70,9 @@ namespace YandexSolver
                 function isVisible(el) {
                     if (!el) return false;
                     var r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    var st = window.getComputedStyle(el);
+                    return st.visibility !== 'hidden' && st.display !== 'none';
                 }
                 var root = document.querySelector('.problem__block-list') || document.querySelector('main') || document.body;
                 var clicked = 0;
@@ -117,16 +119,18 @@ namespace YandexSolver
             }
         }
 
-        public async Task<PageTaskState> ExtractStateAsync(CancellationToken ct)
+        public async Task<PageTaskState> ExtractStateAsync(CancellationToken ct, bool expandSpoilers = true)
         {
-            await ExpandSpoilersAsync(ct).ConfigureAwait(false);
+            if (expandSpoilers) await ExpandSpoilersAsync(ct).ConfigureAwait(false);
 
             const string script = @"(function() {
                 function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
                 function isVisible(el) {
                     if (!el) return false;
                     var r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    var st = window.getComputedStyle(el);
+                    return st.visibility !== 'hidden' && st.display !== 'none';
                 }
                 var main = document.querySelector('main') || document.body;
                 var blocks = document.querySelector('.problem__block-list') || main;
@@ -170,11 +174,48 @@ namespace YandexSolver
                     }
                     return false;
                 }
-                var rawEls = document.querySelectorAll('input, textarea, select, [role=""radio""], [role=""checkbox""], [role=""combobox""], [aria-haspopup=""listbox""], [aria-haspopup=""menu""], [aria-expanded], button.Select2-Button');
-                var hasNamedDrops = document.querySelectorAll('[aria-label=""Выберите вариант""]').length >= 2;
+                var ySelects = document.querySelectorAll('.problem__block-list .select, main .select');
+                for (var ys = 0; ys < ySelects.length; ys++) {
+                    var sb = ySelects[ys];
+                    if (!isVisible(sb) || !sb.querySelector('.select__control') || isDup(sb)) continue;
+                    pickedEls.push(sb);
+                    var wrap = sb.closest('.inline-input') || sb;
+                    var rowLbl = '';
+                    var prev = wrap.previousSibling;
+                    while (prev) {
+                        if (prev.nodeType === 3) {
+                            var nv = clean(prev.nodeValue);
+                            if (nv) { rowLbl = nv; break; }
+                        } else if (prev.nodeType === 1) {
+                            if (prev.tagName.toLowerCase() === 'br') break;
+                            var pt = clean(prev.innerText);
+                            if (pt) { rowLbl = pt + (rowLbl ? ' ' + rowLbl : ''); }
+                        }
+                        prev = prev.previousSibling;
+                    }
+                    var optNodes = sb.querySelectorAll('ol.A11yHidden li');
+                    var optList = [];
+                    for (var oi = 0; oi < optNodes.length; oi++) {
+                        var ot = clean(optNodes[oi].innerText);
+                        if (ot) optList.push(ot);
+                    }
+                    var fullLbl = (rowLbl + (optList.length ? ' [options: ' + optList.join(' | ') + ']' : '')).trim();
+                    var selSpan = sb.querySelector('.selected');
+                    controls.push({
+                        index: controls.length,
+                        kind: 'dropdown',
+                        label: fullLbl.slice(0, 350),
+                        value: clean(selSpan ? selSpan.innerText : '') || '?',
+                        checked: false
+                    });
+                }
+
+                var taskRoot = document.querySelector('.problem__block-list') || document.querySelector('main') || document.body;
+                var rawEls = taskRoot.querySelectorAll('input, textarea, select, [role=""radio""], [role=""checkbox""], [role=""combobox""], [aria-haspopup=""listbox""], [aria-haspopup=""menu""], [aria-expanded], button.Select2-Button');
+                var hasNamedDrops = taskRoot.querySelectorAll('[aria-label=""Выберите вариант""]').length >= 2;
                 for (var j = 0; j < rawEls.length; j++) {
                     var el = rawEls[j];
-                    if (el.closest('.CodeMirror, [role=""listbox""], [role=""menu""], [role=""option""]')) continue;
+                    if (el.closest('.CodeMirror, [role=""listbox""], [role=""menu""], [role=""option""], header, nav, footer, .A11yHidden')) continue;
                     if (!isVisible(el)) continue;
                     if (isDup(el)) continue;
                     var tag = el.tagName.toLowerCase();
@@ -188,9 +229,20 @@ namespace YandexSolver
                     pickedEls.push(el);
                     var ariaLbl = clean(el.getAttribute('aria-label') || '');
                     if (ariaLbl.toLowerCase() === 'выберите вариант') ariaLbl = '';
+                    var selfTxt = clean(el.innerText);
+                    var closestLbl = el.closest('label');
+                    var closestLblTxt = closestLbl ? clean(closestLbl.innerText) : '';
+                    var forLblTxt = '';
+                    if (el.id) {
+                        var forLbl = document.querySelector('label[for=""' + el.id.replace(/""/g, '\\""') + '""]');
+                        if (forLbl) forLblTxt = clean(forLbl.innerText);
+                    }
                     var rowContainer = el.closest('p, li, tr, [class*=""row"" i], [class*=""line"" i]');
-                    var labelEl = el.closest('label') || el.previousElementSibling || (rowContainer && clean(rowContainer.innerText).length <= 200 ? rowContainer : null) || (el.parentElement && clean(el.parentElement.innerText).length <= 200 ? el.parentElement : null);
-                    var label = clean(ariaLbl || (labelEl ? labelEl.innerText : '') || el.placeholder || '');
+                    var rowTxtCand = (rowContainer && clean(rowContainer.innerText).length <= 200) ? clean(rowContainer.innerText) : '';
+                    var parentTxtCand = (el.parentElement && clean(el.parentElement.innerText).length <= 200) ? clean(el.parentElement.innerText) : '';
+                    var nextTxt = (el.nextElementSibling && !el.nextElementSibling.querySelector('input, textarea, select, [role=""radio""], [role=""checkbox""]')) ? clean(el.nextElementSibling.innerText) : '';
+                    var prevTxt = (el.previousElementSibling && !el.previousElementSibling.querySelector('input, textarea, select, [role=""radio""], [role=""checkbox""]')) ? clean(el.previousElementSibling.innerText) : '';
+                    var label = clean(ariaLbl || selfTxt || closestLblTxt || forLblTxt || nextTxt || prevTxt || rowTxtCand || parentTxtCand || el.placeholder || '');
                     var td = el.closest('td, th');
                     if (td) {
                         var tr = td.closest('tr');
@@ -261,6 +313,8 @@ namespace YandexSolver
                     if (vr.width > 64 && vr.height > 64) { hasVisuals = true; break; }
                 }
 
+                var isErr = hasRetry || bodyText.indexOf('Попробуй ещё') >= 0 || bodyText.indexOf('Неправильно') >= 0 || bodyText.indexOf('Ответ неверный') >= 0 || bodyText.indexOf('Ошибка') >= 0 || bodyText.indexOf('Посмотри ответ') >= 0 || !!document.querySelector('.marker_theme_incorrect');
+                var isCorr = !isErr && (bodyText.indexOf('Этот ответ правильный') >= 0 || bodyText.indexOf('Правильно') >= 0);
                 return JSON.stringify({
                     url: location.href,
                     questionText: qText.slice(0, 6000),
@@ -269,8 +323,8 @@ namespace YandexSolver
                     hasFinish: hasFinish,
                     hasRetry: hasRetry,
                     hasVisuals: hasVisuals,
-                    isCorrectBanner: bodyText.indexOf('Этот ответ правильный') >= 0 || bodyText.indexOf('Правильно') >= 0,
-                    isErrorBanner: hasRetry || bodyText.indexOf('Попробуй ещё') >= 0 || bodyText.indexOf('Неправильно') >= 0 || bodyText.indexOf('Ответ неверный') >= 0 || bodyText.indexOf('Ошибка') >= 0,
+                    isCorrectBanner: isCorr,
+                    isErrorBanner: isErr,
                     controls: controls,
                     dragItems: [],
                     dropTargets: []
@@ -347,6 +401,57 @@ namespace YandexSolver
                     catch
                     {
                     }
+                }
+            }
+
+            if (state.Controls.Count > 0)
+            {
+                const string hitAreaScript = @"(function() {
+                    var areas = document.querySelectorAll('.MarkerChooseImage .MarkerChooseImage-HitArea');
+                    if (!areas || areas.length === 0) return '';
+                    var list = [];
+                    for (var i = 0; i < areas.length; i++) {
+                        var r = areas[i].getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        list.push({
+                            index: list.length,
+                            x: r.left + window.scrollX,
+                            y: r.top + window.scrollY,
+                            w: r.width,
+                            h: r.height
+                        });
+                    }
+                    return list.length > 0 ? JSON.stringify(list) : '';
+                })()";
+                try
+                {
+                    object haRaw = await _cdp.EvaluateAsync(hitAreaScript, state.TargetContextId, ct).ConfigureAwait(false);
+                    string haJson = Convert.ToString(haRaw);
+                    if (!string.IsNullOrEmpty(haJson))
+                    {
+                        var arr = _json.Deserialize<ArrayList>(haJson);
+                        if (arr != null && arr.Count == state.Controls.Count)
+                        {
+                            for (int i = 0; i < arr.Count; i++)
+                            {
+                                var d = arr[i] as Dictionary<string, object>;
+                                if (d == null) continue;
+                                double x = Convert.ToDouble(d["x"]);
+                                double y = Convert.ToDouble(d["y"]);
+                                double w = Convert.ToDouble(d["w"]);
+                                double h = Convert.ToDouble(d["h"]);
+                                string png = await _cdp.CaptureClipBase64Async(x, y, w, h, ct).ConfigureAwait(false);
+                                string ocr = await OcrHelper.RecognizePngBase64Async(png).ConfigureAwait(false);
+                                if (!string.IsNullOrEmpty(ocr))
+                                {
+                                    state.Controls[i].Label = ocr;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch
+                {
                 }
             }
 
@@ -688,42 +793,56 @@ namespace YandexSolver
             return state;
         }
 
-        public async Task<string> SolveAndApplyAsync(
+        internal async Task<string> GenerateAnswerAsync(
             PageTaskState state,
             AppSettings settings,
             string retryNote,
-            CancellationToken ct)
+            CancellationToken ct,
+            Action<string, string> progress = null,
+            Action<ApiDiagnostic> completed = null,
+            bool explain = false)
         {
-            string prompt = BuildPrompt(state, retryNote);
+            string prompt = BuildPrompt(state, retryNote, explain);
             Task<string> llmTask = Task.Run(() =>
                 NativeSolverBridge.SolveTask(
                     settings.Provider,
                     settings.BaseUrl,
                     settings.ApiKey,
                     settings.Model,
-                    settings.CustomSystemPrompt,
+                    explain ? "Объясняй по-русски. Верни JSON с единственным текстовым полем explanation. Не возвращай команды для браузера." : settings.CustomSystemPrompt,
                     prompt,
                     settings.Temperature,
-                    state.ScreenshotBase64));
+                    state.ScreenshotBase64,
+                    (kind, value) => { if (!ct.IsCancellationRequested && progress != null) progress(kind, value); },
+                    report => { if (!ct.IsCancellationRequested && completed != null) completed(report); }));
 
             var cancelTcs = new TaskCompletionSource<bool>();
             using (ct.Register(() => cancelTcs.TrySetResult(true)))
             {
-                Task completed = await Task.WhenAny(llmTask, cancelTcs.Task).ConfigureAwait(false);
-                if (completed == cancelTcs.Task)
+                Task finished = await Task.WhenAny(llmTask, cancelTcs.Task).ConfigureAwait(false);
+                if (finished == cancelTcs.Task)
                 {
+                    ObserveCancelledRequest(llmTask);
                     ct.ThrowIfCancellationRequested();
                 }
             }
 
             string llmRaw = await llmTask.ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
 
             LastLlmResponse = llmRaw;
-            return await ApplyAnswerJsonAsync(state, llmRaw, ct).ConfigureAwait(false);
+            return llmRaw;
+        }
+
+        private static void ObserveCancelledRequest(Task task)
+        {
+            task.ContinueWith(failed => GC.KeepAlive(failed.Exception), TaskContinuationOptions.OnlyOnFaulted);
         }
 
         public async Task<string> ApplyAnswerJsonAsync(PageTaskState state, string llmRaw, CancellationToken ct)
         {
+            ct.ThrowIfCancellationRequested();
+            ActionPlan.Create(state, llmRaw);
             LastLlmResponse = llmRaw;
             var answerDict = _json.Deserialize<Dictionary<string, object>>(llmRaw);
             if (answerDict == null)
@@ -820,7 +939,13 @@ namespace YandexSolver
                     string targetVal = Convert.ToString(vals[m]) ?? string.Empty;
                     string clickTriggerJs = @"(function(idx) {
                         function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
-                        function isVisible(el) { if (!el) return false; var r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+                        function isVisible(el) {
+                            if (!el) return false;
+                            var r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) return false;
+                            var st = window.getComputedStyle(el);
+                            return st.visibility !== 'hidden' && st.display !== 'none';
+                        }
                         function collect() {
                             var list = [];
                             var cmEls = document.querySelectorAll('.CodeMirror');
@@ -835,11 +960,17 @@ namespace YandexSolver
                                 }
                                 return false;
                             }
-                            var raw = document.querySelectorAll('input, textarea, select, [role=""radio""], [role=""checkbox""], [role=""combobox""], [aria-haspopup=""listbox""], [aria-haspopup=""menu""], [aria-expanded], button.Select2-Button');
-                            var hasNamedDrops = document.querySelectorAll('[aria-label=""Выберите вариант""]').length >= 2;
+                            var ySelects = document.querySelectorAll('.problem__block-list .select, main .select');
+                            for (var ys = 0; ys < ySelects.length; ys++) {
+                                var sb = ySelects[ys];
+                                if (isVisible(sb) && sb.querySelector('.select__control') && !isDup(sb)) list.push(sb);
+                            }
+                            var taskRoot = document.querySelector('.problem__block-list') || document.querySelector('main') || document.body;
+                            var raw = taskRoot.querySelectorAll('input, textarea, select, [role=""radio""], [role=""checkbox""], [role=""combobox""], [aria-haspopup=""listbox""], [aria-haspopup=""menu""], [aria-expanded], button.Select2-Button');
+                            var hasNamedDrops = taskRoot.querySelectorAll('[aria-label=""Выберите вариант""]').length >= 2;
                             for (var i = 0; i < raw.length; i++) {
                                 var el = raw[i];
-                                if (el.closest('.CodeMirror, [role=""listbox""], [role=""menu""], [role=""option""]') || !isVisible(el) || isDup(el)) continue;
+                                if (el.closest('.CodeMirror, [role=""listbox""], [role=""menu""], [role=""option""], header, nav, footer, .A11yHidden') || !isVisible(el) || isDup(el)) continue;
                                 var tag = el.tagName.toLowerCase();
                                 var roleAttr = (el.getAttribute('role') || '').toLowerCase();
                                 var hasPopup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
@@ -885,8 +1016,9 @@ namespace YandexSolver
                             window.__ysActiveSelect = sel;
                             return JSON.stringify({ status: 'native-select' });
                         }
-                        el.scrollIntoView({ block: 'center' });
-                        var rr = el.getBoundingClientRect();
+                        var clickTarget = el.querySelector('.select__control') || el;
+                        clickTarget.scrollIntoView({ block: 'center' });
+                        var rr = clickTarget.getBoundingClientRect();
                         return JSON.stringify({ status: 'opened', x: Math.round(rr.left + rr.width / 2), y: Math.round(rr.top + rr.height / 2) });
                     })(" + m + ")";
 
@@ -914,7 +1046,9 @@ namespace YandexSolver
                             el.dispatchEvent(new Event('change', { bubbles: true }));
                             return true;
                         })(" + _json.Serialize(targetVal) + ")";
-                        await _cdp.EvaluateAsync(selectJs, state.TargetContextId, ct).ConfigureAwait(false);
+                        object selected = await _cdp.EvaluateAsync(selectJs, state.TargetContextId, ct).ConfigureAwait(false);
+                        if (!(selected is bool) || !(bool)selected)
+                            throw new InvalidOperationException("Нужный пункт списка не найден. Отправка ответа отменена.");
                         appliedDrops++;
                         continue;
                     }
@@ -927,7 +1061,13 @@ namespace YandexSolver
                         await Task.Delay(140, ct).ConfigureAwait(false);
                         string pickJs = @"(function(activeIdx, val) {
                             function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
-                            function isVisible(el) { if (!el) return false; var r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+                            function isVisible(el) {
+                            if (!el) return false;
+                            var r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) return false;
+                            var st = window.getComputedStyle(el);
+                            return st.visibility !== 'hidden' && st.display !== 'none';
+                        }
                             var activeTrig = window.__ysDrops ? window.__ysDrops[activeIdx] : null;
                             var trigRect = activeTrig ? activeTrig.getBoundingClientRect() : null;
                             function isOtherTrigger(el) {
@@ -939,6 +1079,13 @@ namespace YandexSolver
                                 }
                                 return false;
                             }
+                            function isOptionNode(el) {
+                                var role = (el.getAttribute('role') || '').toLowerCase();
+                                if (role === 'option' || role === 'menuitem') return true;
+                                if (el.tagName === 'LI') return true;
+                                var cls = String(el.className || '');
+                                return /select2-item|menu-item|menu__item|select__item/i.test(cls);
+                            }
                             var target = String(val || '').trim().toLowerCase();
                             function findIn(nodeList) {
                                 var exactPopup = null;
@@ -947,30 +1094,36 @@ namespace YandexSolver
                                 for (var k = 0; k < nodeList.length; k++) {
                                     var it = nodeList[k];
                                     if (!isVisible(it) || isOtherTrigger(it)) continue;
+                                    if (it.closest('.A11yHidden, .selected, .select__control')) continue;
                                     var r = it.getBoundingClientRect();
-                                    if (r.height < 16 || r.height > 64 || r.width < 20 || r.width > 380) continue;
-                                    if (trigRect && Math.abs(r.top - trigRect.top) < 6 && Math.abs(r.left - trigRect.left) < 12) continue;
+                                    if (r.height < 12 || r.height > 80 || r.width < 8 || r.width > 420) continue;
+                                    var inPortal = !it.closest('.problem__block-list');
+                                    var inPopup = inPortal || !!(it.closest('[role=""listbox""], [role=""menu""], [class*=""popup"" i], [class*=""menu"" i], [class*=""dropdown"" i]'));
+                                    if (!inPopup && trigRect && Math.abs(r.top - trigRect.top) < 6 && Math.abs(r.left - trigRect.left) < 12) continue;
                                     var txt = clean(it.innerText).toLowerCase();
                                     if (!txt) continue;
-                                    var hasMatchingChild = false;
-                                    for (var c = 0; c < it.children.length; c++) {
-                                        if (clean(it.children[c].innerText).toLowerCase() === txt) { hasMatchingChild = true; break; }
+                                    if (!isOptionNode(it)) {
+                                        var hasMatchingChild = false;
+                                        for (var c = 0; c < it.children.length; c++) {
+                                            if (clean(it.children[c].innerText).toLowerCase() === txt) { hasMatchingChild = true; break; }
+                                        }
+                                        if (hasMatchingChild) continue;
                                     }
-                                    if (hasMatchingChild) continue;
                                     if (txt === target) {
-                                        var inPopup = !!(it.closest('[role=""listbox""], [role=""menu""], [class*=""popup"" i], [class*=""menu"" i], [class*=""dropdown"" i], [class*=""list"" i]'));
-                                        if (inPopup) exactPopup = it;
-                                        exactAny = it;
+                                        if (inPopup) {
+                                            if (!exactPopup || isOptionNode(it)) exactPopup = it;
+                                        }
+                                        if (!exactAny || isOptionNode(it)) exactAny = it;
                                     } else if (!partial && target.length >= 2 && txt.indexOf(target) >= 0 && txt.length <= target.length + 20) {
                                         partial = it;
                                     }
                                 }
                                 return exactPopup || exactAny || partial;
                             }
-                            var scope = (activeTrig && activeTrig.parentElement) ? activeTrig.parentElement : document;
-                            var chosen = findIn(scope.querySelectorAll('[role=""option""], [role=""menuitem""], .Select2-Item, .Menu-Item, [role=""listbox""] *, [role=""menu""] *, ul li, button, div, span, a'));
-                            if (!chosen && scope !== document) {
-                                chosen = findIn(document.querySelectorAll('[role=""option""], [role=""menuitem""], .Select2-Item, .Menu-Item, [role=""listbox""] *, [role=""menu""] *, ul li'));
+                            var chosen = findIn(document.querySelectorAll('[role=""option""], [role=""menuitem""], .Select2-Item, .Menu-Item, .select__popup *, .popup *, [class*=""popup"" i] *, [class*=""select__menu"" i] *, [role=""listbox""] *, [role=""menu""] *, ol li, ul li'));
+                            if (!chosen) {
+                                var allDivs = document.querySelectorAll('body > div *, [class*=""select_opened""] *');
+                                chosen = findIn(allDivs);
                             }
                             if (chosen) {
                                 chosen.scrollIntoView({ block: 'nearest' });
@@ -981,6 +1134,12 @@ namespace YandexSolver
                         })(" + m + ", " + _json.Serialize(targetVal) + ")";
                         object pickRaw = await _cdp.EvaluateAsync(pickJs, state.TargetContextId, ct).ConfigureAwait(false);
                         var pickDict = _json.Deserialize<Dictionary<string, object>>(Convert.ToString(pickRaw));
+                        if (pickDict == null || !GetBool(pickDict, "found"))
+                        {
+                            await Task.Delay(120, ct).ConfigureAwait(false);
+                            pickRaw = await _cdp.EvaluateAsync(pickJs, state.TargetContextId, ct).ConfigureAwait(false);
+                            pickDict = _json.Deserialize<Dictionary<string, object>>(Convert.ToString(pickRaw));
+                        }
                         if (pickDict != null && GetBool(pickDict, "found"))
                         {
                             int ox = Convert.ToInt32(pickDict["x"]);
@@ -990,20 +1149,25 @@ namespace YandexSolver
                         }
                         else
                         {
-                            await _cdp.ClickAtAsync(tx, ty, ct).ConfigureAwait(false);
+                            await _cdp.EvaluateAsync("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }))", state.TargetContextId, ct).ConfigureAwait(false);
+                            throw new InvalidOperationException("Нужный пункт списка не найден. Отправка ответа отменена.");
                         }
                         await Task.Delay(80, ct).ConfigureAwait(false);
                     }
+                    else if (trigStatus != "native-select")
+                        throw new InvalidOperationException("Поле списка больше недоступно. Отправка ответа отменена.");
                 }
                 return "inputs:" + appliedDrops;
             }
 
             string actionJson = _json.Serialize(answerDict);
-            string applyScript = @"(function(ans) {
+            string applyScript = @"(function(ans, expectedCount) {
                 function isVisible(el) {
                     if (!el) return false;
                     var r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    var st = window.getComputedStyle(el);
+                    return st.visibility !== 'hidden' && st.display !== 'none';
                 }
                 function setDropdownOrSelect(el, val) {
                     var target = String(val || '').trim().toLowerCase();
@@ -1056,24 +1220,70 @@ namespace YandexSolver
                     el.dispatchEvent(new Event('change', { bubbles: true }));
                 }
                 var els = [];
+                function isDup(el) {
+                    var er = el.getBoundingClientRect();
+                    for (var p = 0; p < els.length; p++) {
+                        var prev = els[p];
+                        if (prev.contains(el) || el.contains(prev)) return true;
+                        var pr = prev.getBoundingClientRect();
+                        if (Math.abs((er.left + er.width / 2) - (pr.left + pr.width / 2)) < 10 && Math.abs((er.top + er.height / 2) - (pr.top + pr.height / 2)) < 10) return true;
+                    }
+                    return false;
+                }
                 var cmEls = document.querySelectorAll('.CodeMirror');
                 for (var c = 0; c < cmEls.length; c++) {
                     if (isVisible(cmEls[c]) && cmEls[c].CodeMirror) els.push(cmEls[c]);
                 }
-                var raw = document.querySelectorAll('input, textarea, select, [role=""radio""], [role=""checkbox""], [role=""combobox""], [aria-haspopup=""listbox""], button.Select2-Button');
+                var taskRoot = document.querySelector('.problem__block-list') || document.querySelector('main') || document.body;
+                var raw = taskRoot.querySelectorAll('input, textarea, select, [role=""radio""], [role=""checkbox""], [role=""combobox""], [aria-haspopup=""listbox""], [aria-haspopup=""menu""], [aria-expanded], button.Select2-Button');
+                var hasNamedDrops = taskRoot.querySelectorAll('[aria-label=""Выберите вариант""]').length >= 2;
                 for (var i = 0; i < raw.length; i++) {
                     var el = raw[i];
-                    if (el.closest('.CodeMirror')) continue;
-                    if (!isVisible(el)) continue;
-                    var t = (el.getAttribute('type') || el.getAttribute('role') || el.tagName).toLowerCase();
-                    if (t === 'hidden' || t === 'submit' || t === 'button') continue;
+                    if (el.closest('.CodeMirror, [role=""listbox""], [role=""menu""], [role=""option""], header, nav, footer, .A11yHidden')) continue;
+                    if (!isVisible(el) || isDup(el)) continue;
+                    var tag = el.tagName.toLowerCase();
+                    var roleAttr = (el.getAttribute('role') || '').toLowerCase();
+                    var hasPopup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+                    var cls = String(el.className || '');
+                    var isDrop = tag === 'select' || roleAttr === 'combobox' || hasPopup === 'listbox' || hasPopup === 'menu' || el.hasAttribute('aria-expanded') || /select2-button/i.test(cls);
+                    if (hasNamedDrops && isDrop && (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase() !== 'выберите вариант') continue;
+                    var t = (isDrop ? 'dropdown' : (el.getAttribute('type') || roleAttr || tag)).toLowerCase();
+                    if (!isDrop && (t === 'hidden' || t === 'submit' || t === 'button')) continue;
                     els.push(el);
                 }
+                if (els.length === 0) {
+                    var cand = taskRoot.querySelectorAll('button, [role=""button""], [tabindex], div, span');
+                    var ignoreBtns = ['ответить', 'проверить', 'дальше', 'далее', 'продолжить', 'завершить', 'ещё раз', 'еще раз', 'сбросить', 'закрыть', 'подсказка', 'продолжение', 'закрыть подсказку'];
+                    for (var d = 0; d < cand.length; d++) {
+                        var cel = cand[d];
+                        if (!isVisible(cel) || cel.disabled || cel.closest('header, nav, footer')) continue;
+                        var ctag = cel.tagName.toLowerCase();
+                        var crole = (cel.getAttribute('role') || '').toLowerCase();
+                        if ((ctag === 'div' || ctag === 'span') && crole !== 'button' && !cel.hasAttribute('tabindex')) {
+                            var cst = window.getComputedStyle(cel);
+                            if (cst.cursor !== 'pointer' && !cel.querySelector('svg')) continue;
+                            if (cel.querySelector('button, input, select, textarea, [role=""button""], [tabindex]')) continue;
+                        }
+                        var cr = cel.getBoundingClientRect();
+                        if (cr.width < 24 || cr.width > 340 || cr.height < 18 || cr.height > 64) continue;
+                        var ctxt = (cel.innerText || '').replace(/\s+/g, ' ').trim();
+                        var clow = ctxt.toLowerCase();
+                        if (!ctxt || ctxt.length > 45) continue;
+                        var ig = false;
+                        for (var kg = 0; kg < ignoreBtns.length; kg++) { if (clow === ignoreBtns[kg] || clow.indexOf(ignoreBtns[kg]) >= 0) { ig = true; break; } }
+                        if (!ig) els.push(cel);
+                    }
+                }
 
+                if (els.length !== expectedCount) throw new Error('Набор полей изменился. Ответ не применён.');
                 if (ans.type === 'choice' && Array.isArray(ans.indices)) {
-                    for (var k = 0; k < ans.indices.length; k++) {
-                        var idx = ans.indices[k];
-                        if (els[idx]) els[idx].click();
+                    for (var k = 0; k < els.length; k++) {
+                        var chosen = ans.indices.indexOf(k) >= 0;
+                        var kind = (els[k].getAttribute('type') || els[k].getAttribute('role') || '').toLowerCase();
+                        var checked = els[k].checked === true || els[k].getAttribute('aria-checked') === 'true';
+                        if (kind === 'checkbox') {
+                            if (chosen !== checked) els[k].click();
+                        } else if (chosen && !checked) els[k].click();
                     }
                     return 'choice:' + ans.indices.join(',');
                 }
@@ -1084,7 +1294,7 @@ namespace YandexSolver
                     return 'inputs:' + ans.values.length;
                 }
                 return 'noop';
-            })(" + actionJson + ")";
+            })(" + actionJson + ", " + state.Controls.Count + ")";
 
             object applied = await _cdp.EvaluateAsync(applyScript, state.TargetContextId, ct).ConfigureAwait(false);
             return Convert.ToString(applied);
@@ -1151,31 +1361,42 @@ namespace YandexSolver
 
         public async Task<bool> ClickButtonAsync(string[] titles, CancellationToken ct)
         {
+            return !string.IsNullOrEmpty(await FindButtonAsync(titles, ct, true).ConfigureAwait(false));
+        }
+
+        public async Task<string> FindButtonAsync(string[] titles, CancellationToken ct, bool click = false)
+        {
             string titlesJson = _json.Serialize(titles);
-            string script = @"(function(targets) {
+            string script = @"(function(targets, click) {
                 function clean(s) { return (s || '').replace(/\s+/g, ' ').trim().toLowerCase(); }
                 function isVisible(el) {
                     if (!el) return false;
                     var r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    var st = window.getComputedStyle(el);
+                    return st.visibility !== 'hidden' && st.display !== 'none';
                 }
                 var btns = document.querySelectorAll('button, a[role=""button""]');
+                var matches = [];
                 for (var i = 0; i < btns.length; i++) {
                     var b = btns[i];
                     if (!isVisible(b) || b.disabled) continue;
                     var t = clean(b.innerText);
                     for (var k = 0; k < targets.length; k++) {
-                        if (t === targets[k] || t.indexOf(targets[k]) >= 0) {
-                            b.click();
-                            return true;
+                        if (t === clean(targets[k]) || (!click && t.indexOf(clean(targets[k])) >= 0)) {
+                            matches.push(b);
+                            break;
                         }
                     }
                 }
-                return false;
-            })(" + titlesJson + ")";
+                if (matches.length !== 1) return '';
+                var title = (matches[0].innerText || '').replace(/\s+/g, ' ').trim();
+                if (click) matches[0].click();
+                return title;
+            })(" + titlesJson + ", " + (click ? "true" : "false") + ")";
 
             object res = await _cdp.EvaluateAsync(script, ct).ConfigureAwait(false);
-            return res is bool && (bool)res;
+            return Convert.ToString(res) ?? string.Empty;
         }
 
         private async Task<List<DragNode>> GetCurrentDragNodesAsync(CancellationToken ct)
@@ -1235,7 +1456,7 @@ namespace YandexSolver
             return nodes;
         }
 
-        private static string BuildPrompt(PageTaskState state, string retryNote)
+        private static string BuildPrompt(PageTaskState state, string retryNote, bool explain = false)
         {
             var sb = new StringBuilder();
             sb.AppendLine("Реши задание из Яндекс Учебника.");
@@ -1282,6 +1503,11 @@ namespace YandexSolver
                 sb.AppendLine("Примечание к прошлой попытке: " + retryNote);
             }
             sb.AppendLine();
+            if (explain)
+            {
+                sb.AppendLine("Вместо действий дай понятное учебное объяснение по-русски: правило, основные шаги и проверку результата. Не раскрывай внутренний ход размышлений. Верни только JSON {\"explanation\":\"текст объяснения\"}. Не используй type, indices, values, moves или order.");
+                return sb.ToString();
+            }
             sb.AppendLine("Верни строго JSON одного из форматов:");
             sb.AppendLine("1) Для выбора вариантов (radio/checkbox): {\"type\":\"choice\",\"indices\":[0]}");
             sb.AppendLine("   - Если kind=radio: выбери ровно 1 индекс.");

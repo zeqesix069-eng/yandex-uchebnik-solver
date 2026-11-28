@@ -3,3 +3,7 @@ YandexSolver/obj/
 YandexSolver/bin/
 *.user
 *.suo
+__pycache__/
+settings.ini
+answers_cache.json
+Profiles/

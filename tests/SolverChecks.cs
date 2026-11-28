@@ -1,0 +1,86 @@
+using System;
+using System.Collections.Generic;
+using System.Web.Script.Serialization;
+using YandexSolver;
+
+internal static class SolverChecks
+{
+    private static int passed;
+
+    private static void Check(bool condition, string name)
+    {
+        if (!condition) throw new InvalidOperationException(name);
+        passed++;
+    }
+
+    private static void Reject(Action action, string name)
+    {
+        bool rejected = false;
+        try { action(); }
+        catch (InvalidOperationException) { rejected = true; }
+        Check(rejected, name);
+    }
+
+    public static void Main()
+    {
+        var state = new PageTaskState { Url = "https://education.yandex.ru/task/1", QuestionText = "2 + 2", HasSubmit = true };
+        state.Controls.Add(new TaskControl { Index = 0, Kind = "text", Label = "Ответ", Value = string.Empty });
+        var plan = ActionPlan.Create(state, "{\"type\":\"inputs\",\"values\":[\"4\"]}");
+        Check(plan.Preview.Contains("Ответ") && plan.Preview.Contains("4"), "input preview identifies its field and value");
+        string original = ActionPlan.GetFingerprint(state);
+        state.Controls[0].Value = "3";
+        Check(original != ActionPlan.GetFingerprint(state), "edited field invalidates plan");
+        state.Controls[0].Value = string.Empty;
+        state.Url += "?task=2";
+        Check(original != ActionPlan.GetFingerprint(state), "navigation invalidates plan even with identical task text");
+        state.Url = "https://education.yandex.ru/task/1";
+        Reject(() => ActionPlan.Create(state, "{\"type\":\"inputs\",\"values\":[]}"), "partial field list is rejected");
+        Reject(() => ActionPlan.Create(state, "{\"type\":\"choice\",\"indices\":[0]}"), "text field cannot be clicked as a choice");
+        Reject(() => ActionPlan.Create(state, "{\"type\":\"script\",\"code\":\"alert(1)\"}"), "unknown action type is rejected");
+        state.Controls[0].Kind = "checkbox";
+        state.Controls[0].Checked = true;
+        state.Controls.Add(new TaskControl { Index = 1, Kind = "checkbox", Label = "Другой вариант" });
+        plan = ActionPlan.Create(state, "{\"type\":\"choice\",\"indices\":[1]}");
+        Check(plan.Preview.Contains("Другой вариант") && plan.Preview.Contains("Снять отметку"), "choice preview includes clearing old checkboxes");
+        original = plan.Fingerprint;
+        state.Controls[0].Checked = false;
+        Check(original != ActionPlan.GetFingerprint(state), "checked state invalidates plan");
+        Reject(() => ActionPlan.Create(state, "{\"type\":\"choice\",\"indices\":[1,1]}"), "duplicate choices rejected");
+        Reject(() => ActionPlan.Create(state, "{\"type\":\"choice\",\"indices\":[2]}"), "out of range choice rejected");
+        Reject(() => ActionPlan.Create(state, "{\"type\":\"choice\",\"indices\":[0.4]}"), "fractional index rejected rather than rounded");
+        state.Controls[0].Kind = state.Controls[1].Kind = "radio";
+        Reject(() => ActionPlan.Create(state, "{\"type\":\"choice\",\"indices\":[0,1]}"), "multiple radio choices rejected");
+        state.DragItems.Add(new DragNode { Index = 0, Label = "Карточка", X = 20, Y = 30 });
+        state.DropTargets.Add(new DragNode { Index = 0, Label = "Зона", X = 200, Y = 300 });
+        Check(ActionPlan.Create(state, "{\"type\":\"drag\",\"moves\":[{\"itemIndex\":0,\"targetIndex\":0}]}").Preview.Contains("Зона"), "drag preview names its target");
+        state.IsReorderList = true;
+        state.DragItems.Add(new DragNode { Index = 1, Label = "Вторая" });
+        Check(ActionPlan.Create(state, "{\"type\":\"reorder\",\"order\":[1,0]}").Preview.Contains("Позиция 1: «Вторая»"), "reorder preview identifies final positions");
+        Reject(() => ActionPlan.Create(state, "{\"type\":\"reorder\",\"order\":[1]}"), "partial reorder rejected");
+        string key = "private/value+secret";
+        string address = ApiDiagnostic.SafeAddress("https://user:password@api.example.test/v1/models/x:generateContent?key=" + Uri.EscapeDataString(key) + "&other=private", key);
+        Check(!address.Contains("password") && !address.Contains("user@") && !address.Contains("private"), "diagnostic URL strips credentials and all query values");
+        string redacted = ApiDiagnostic.Redact("Bearer " + key + " " + Uri.EscapeDataString(key) + " {\"api_key\":\"another-secret\"}", key);
+        Check(!redacted.Contains(key) && !redacted.Contains(Uri.EscapeDataString(key)) && !redacted.Contains("another-secret"), "raw encoded and JSON secrets are removed");
+        Check(ApiDiagnostic.ExplainError(401, 0, "").Contains("ключ"), "401 is understandable in Russian");
+        Check(ApiDiagnostic.ExplainError(403, 0, "client not allowed").Contains("клиента"), "client restriction is distinct from invalid key");
+        Check(ApiDiagnostic.ExplainError(404, 0, "model not found").Contains("Модель"), "unavailable model classified");
+        Check(ApiDiagnostic.ExplainError(429, 0, "").Contains("лимит"), "rate limit classified");
+        Check(ApiDiagnostic.ExplainError(0, 12002, "").Contains("вовремя"), "timeout classified");
+        Check(ApiDiagnostic.ExplainError(200, 0, "Response stream did not complete").Contains("не применён"), "incomplete stream is not presented as success");
+        var report = new ApiDiagnostic { Provider = "Custom", Model = "test", Address = address, Status = 401, Result = "Неверный ключ" };
+        Check(!report.ToReport().Contains(key) && report.ToReport().Contains("Адрес запроса"), "report contains allowlisted diagnostic fields");
+        var release = ReleaseClient.Parse("{\"tag_name\":\"v1.8.0\",\"body\":\"Изменения\",\"assets\":[]}");
+        Check(!release.IsNewer && release.Notes == "Изменения", "same three-part version is not offered as an update");
+        release = ReleaseClient.Parse("{\"tag_name\":\"v1.9.0\",\"body\":\"\",\"assets\":[]}");
+        Check(release.IsNewer && !release.CanDownload, "new version without verified asset cannot download");
+        Reject(() => ReleaseClient.Parse("{\"tag_name\":\"not-a-version\"}"), "invalid release version rejected");
+        var asset = new Dictionary<string, object> { { "name", "YandexSolver.exe" }, { "browser_download_url", "https://attacker.test/solver.exe" }, { "size", 10 }, { "digest", "sha256:" + new string('a', 64) } };
+        var fields = new Dictionary<string, object> { { "tag_name", "v1.9.0" }, { "assets", new[] { asset } } };
+        Reject(() => ReleaseClient.Parse(new JavaScriptSerializer().Serialize(fields)), "external update URL rejected");
+        asset["browser_download_url"] = "https://github.com/zeqesix069-eng/yandex-uchebnik-solver/releases/download/v1.9.0/YandexSolver.exe";
+        Check(ReleaseClient.Parse(new JavaScriptSerializer().Serialize(fields)).CanDownload, "matching release asset with SHA-256 is downloadable");
+        Check(new AppSettings().ConfirmActions, "confirmation defaults to enabled");
+        Console.WriteLine("PASS: " + passed + " action, redaction, diagnostic and update checks");
+    }
+}

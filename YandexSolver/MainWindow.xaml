@@ -78,12 +78,13 @@
                     </Grid>
                 </Border>
                 <ScrollViewer x:Name="WorkPanel" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                    <Grid x:Name="WorkCanvas" Height="{Binding ViewportHeight, ElementName=WorkPanel}" MinHeight="500">
+                    <Grid x:Name="WorkCanvas" Height="{Binding ViewportHeight, ElementName=WorkPanel}" MinHeight="850">
                         <Grid Margin="24,19,24,20">
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="*" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
                             <Grid Margin="0,0,0,17">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
@@ -99,7 +100,8 @@
                                             <TextBlock Text="Автопрохождение" />
                                         </StackPanel>
                                     </Button>
-                                    <Button x:Name="SolveStepButton" Content="Решить шаг" ToolTip="Решить текущий шаг" Style="{StaticResource SecondaryButtonStyle}" Click="SolveStep_Click" Margin="0,0,6,3" />
+                                     <Button x:Name="SolveStepButton" Content="Решить шаг" ToolTip="Решить текущий шаг" Style="{StaticResource SecondaryButtonStyle}" Click="SolveStep_Click" Margin="0,0,6,3" />
+                                     <Button x:Name="ExplainButton" Content="Объяснить решение" Style="{StaticResource SecondaryButtonStyle}" Click="Explain_Click" Margin="0,0,6,3" />
                                     <Button x:Name="StopButton" Content="Стоп" Style="{StaticResource DangerButtonStyle}" Click="Stop_Click" IsEnabled="False" Margin="0,0,0,3" />
                                 </WrapPanel>
                             </Grid>
@@ -182,6 +184,46 @@
                                     </Grid>
                                 </Border>
                             </Grid>
+                            <Border x:Name="SolutionCard" Grid.Row="3" Style="{StaticResource Card}" Margin="0,14,0,0">
+                                <StackPanel>
+                                    <TabControl x:Name="SolutionTabs" Height="224" Background="Transparent" BorderThickness="0" Foreground="{DynamicResource TextPrimaryBrush}">
+                                        <TabControl.Resources>
+                                            <Style TargetType="TabItem">
+                                                <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+                                                <Setter Property="Template">
+                                                    <Setter.Value>
+                                                        <ControlTemplate TargetType="TabItem">
+                                                            <Border x:Name="TabBorder" Padding="12,7" Margin="0,0,6,7" CornerRadius="6" Background="Transparent">
+                                                                <ContentPresenter ContentSource="Header" />
+                                                            </Border>
+                                                            <ControlTemplate.Triggers>
+                                                                <Trigger Property="IsSelected" Value="True">
+                                                                    <Setter TargetName="TabBorder" Property="Background" Value="{DynamicResource NavSelectionBrush}" />
+                                                                    <Setter Property="Foreground" Value="{DynamicResource NavInkBrush}" />
+                                                                </Trigger>
+                                                            </ControlTemplate.Triggers>
+                                                        </ControlTemplate>
+                                                    </Setter.Value>
+                                                </Setter>
+                                            </Style>
+                                        </TabControl.Resources>
+                                        <TabItem x:Name="ProgressTab" Header="Ход решения">
+                                            <TextBox x:Name="ProgressBox" Style="{StaticResource OutputBox}" Text="Здесь появятся этапы запроса и резюме рассуждений, если API его предоставляет." />
+                                        </TabItem>
+                                        <TabItem x:Name="ActionsTab" Header="Действия">
+                                            <TextBox x:Name="ActionPreviewBox" Style="{StaticResource OutputBox}" Text="Перед выполнением здесь появятся поля, варианты ответа и кнопки." />
+                                        </TabItem>
+                                        <TabItem x:Name="ExplanationTab" Header="Объяснение">
+                                            <TextBox x:Name="ExplanationBox" Style="{StaticResource OutputBox}" Text="«Объяснить решение» не заполняет и не отправляет ответ на сайте." />
+                                        </TabItem>
+                                    </TabControl>
+                                    <WrapPanel Margin="0,10,0,0">
+                                        <CheckBox x:Name="ConfirmActionsCheck" Content="Только по подтверждению" Style="{StaticResource DarkCheckBoxStyle}" VerticalAlignment="Center" Margin="0,0,18,4" />
+                                        <Button x:Name="ConfirmButton" Content="Подтвердить" IsEnabled="False" Style="{StaticResource PrimaryButtonStyle}" Click="Confirm_Click" Margin="0,0,8,0" />
+                                        <Button x:Name="CancelPlanButton" Content="Отменить" IsEnabled="False" Style="{StaticResource SecondaryButtonStyle}" Click="CancelPlan_Click" />
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
                         </Grid>
                     </Grid>
                 </ScrollViewer>
@@ -560,11 +602,13 @@
                                 </Grid>
 
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                    <Button x:Name="CopyApiReportButton" Content="Скопировать отчёт" IsEnabled="False" Style="{StaticResource SecondaryButtonStyle}" Click="CopyApiReport_Click" Margin="0,0,8,0" />
                                     <Button x:Name="TestApiButton"
                                             Content="Проверить API"
                                             Style="{StaticResource SecondaryButtonStyle}"
                                             Click="TestApi_Click" />
                                 </StackPanel>
+                                <TextBox x:Name="ApiDiagnosticBox" Style="{StaticResource OutputBox}" Height="145" Margin="0,10,0,0" Text="Диагностика появится после запроса к API. Ключи и содержимое задания в отчёт не включаются." />
                             </StackPanel>
                         </Border>
 
@@ -655,6 +699,17 @@
                             </StackPanel>
                         </Border>
 
+                        <Border Style="{StaticResource Card}" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="Обновления" Style="{StaticResource SectionTitle}" Margin="0,0,0,8" />
+                                <TextBlock x:Name="VersionText" Style="{StaticResource Hint}" />
+                                <TextBox x:Name="ReleaseNotesBox" Style="{StaticResource OutputBox}" Height="130" Margin="0,8,0,10" Text="Нажмите «Проверить обновления», чтобы прочитать список изменений." />
+                                <WrapPanel>
+                                    <Button x:Name="CheckUpdatesButton" Content="Проверить обновления" Style="{StaticResource SecondaryButtonStyle}" Click="CheckUpdates_Click" Margin="0,0,8,0" />
+                                    <Button x:Name="DownloadUpdateButton" Content="Скачать обновление" IsEnabled="False" Style="{StaticResource PrimaryButtonStyle}" Click="DownloadUpdate_Click" />
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </ScrollViewer>
                     <Border Grid.Row="1" Background="{DynamicResource BgChromeBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0" Padding="24,9">

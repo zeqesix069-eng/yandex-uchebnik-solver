@@ -1,7 +1,9 @@
+param([string]$OutputDirectory = "build\Release")
+
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$outDir = Join-Path $root "build\Release"
+$outDir = if ([IO.Path]::IsPathRooted($OutputDirectory)) { $OutputDirectory } else { Join-Path $root $OutputDirectory }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
@@ -22,7 +24,7 @@ $dllPath = Join-Path $outDir "SolverCore.dll"
 if ($LASTEXITCODE -ne 0) { throw "g++ build failed with code $LASTEXITCODE" }
 
 $msbuild = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe"
-& $msbuild (Join-Path $root "YandexSolver\YandexSolver.csproj") /p:Configuration=Release /p:Platform=x64 /nologo /v:minimal
+& $msbuild (Join-Path $root "YandexSolver\YandexSolver.csproj") /p:Configuration=Release /p:Platform=x64 "/p:OutputPath=$outDir\" "/p:NativeCorePath=$dllPath" /nologo /v:minimal
 if ($LASTEXITCODE -ne 0) { throw "MSBuild failed with code $LASTEXITCODE" }
 
 Write-Host "Built: $dllPath"

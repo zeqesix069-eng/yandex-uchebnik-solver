@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -11,6 +12,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Web.Script.Serialization;
 
 namespace YandexSolver
 {
@@ -39,6 +41,11 @@ namespace YandexSolver
         private CancellationTokenSource _runCts;
         private bool _isKeyVisible;
         private bool _suppressUiEvents;
+        private TaskCompletionSource<bool> _pendingConfirmation;
+        private ApiDiagnostic _lastDiagnostic;
+        private ReleaseClient _latestRelease;
+        private int _requestId;
+        private bool _hasSummary;
 
         public MainWindow()
         {
@@ -49,6 +56,7 @@ namespace YandexSolver
             StateChanged += MainWindow_StateChanged;
             SourceInitialized += MainWindow_SourceInitialized;
             ApplySettingsToUi(AppSettings.Load());
+            VersionText.Text = "Установлена: " + ReleaseClient.InstalledVersion.ToString(3) + " · Доступная: не проверена";
         }
 
         private void MainWindow_SourceInitialized(object sender, EventArgs e)
@@ -150,6 +158,7 @@ namespace YandexSolver
             AutoAdvanceCheck.IsChecked = _settings.AutoAdvance;
             SkipTheoryCheck.IsChecked = _settings.SkipTheory;
             RetryOnWrongCheck.IsChecked = _settings.RetryOnWrong;
+            ConfirmActionsCheck.IsChecked = _settings.ConfirmActions;
             PortableModeCheck.IsChecked = _settings.PortableMode;
             BossHotkeyCheck.IsChecked = _settings.BossHotkeyEnabled;
             SchoolCodeBox.Text = _settings.SchoolCode;
@@ -180,6 +189,7 @@ namespace YandexSolver
             _settings.AutoAdvance = AutoAdvanceCheck.IsChecked == true;
             _settings.SkipTheory = SkipTheoryCheck.IsChecked == true;
             _settings.RetryOnWrong = RetryOnWrongCheck.IsChecked == true;
+            _settings.ConfirmActions = ConfirmActionsCheck.IsChecked == true;
             _settings.PortableMode = PortableModeCheck.IsChecked == true;
             _settings.BossHotkeyEnabled = BossHotkeyCheck.IsChecked == true;
             _settings.SchoolCode = SchoolCodeBox.Text.Trim();
@@ -206,7 +216,7 @@ namespace YandexSolver
             RailColumn.Width = new GridLength(compactRail ? 74 : 202);
             Resources["NavLabelVisibility"] = compactRail ? Visibility.Collapsed : Visibility.Visible;
 
-            bool wrapCommands = width < 910;
+            bool wrapCommands = width < 1240;
             Grid.SetColumn(RunCommands, wrapCommands ? 0 : 1);
             Grid.SetColumnSpan(RunCommands, wrapCommands ? 2 : 1);
             Grid.SetRow(RunCommands, wrapCommands ? 1 : 0);
@@ -219,7 +229,7 @@ namespace YandexSolver
             Grid.SetRow(JournalCard, stacked ? 1 : 0);
             JournalCard.Height = stacked ? 196 : double.NaN;
             JournalCard.Margin = new Thickness(0, stacked ? 14 : 0, 0, 0);
-            WorkCanvas.MinHeight = stacked ? 759 : 510;
+            WorkCanvas.MinHeight = stacked ? 1060 : 850;
         }
 
         private void Maximize_Click(object sender, RoutedEventArgs e)
@@ -365,6 +375,7 @@ namespace YandexSolver
 
         private async void TestApi_Click(object sender, RoutedEventArgs e)
         {
+            if (_runCts != null) return;
             ReadSettingsFromUi();
             if (string.IsNullOrEmpty(_settings.ApiKey) && _settings.Provider != "Ollama (локально)")
             {
@@ -372,20 +383,31 @@ namespace YandexSolver
                 return;
             }
 
-            TestApiButton.IsEnabled = false;
+            _runCts = new CancellationTokenSource();
+            CancellationToken ct = _runCts.Token;
+            SetRunningState(true);
+            int requestId = BeginModelRequest("Проверка подключения к API.");
             SetStatus("Проверяю API (" + _settings.Provider + ")...", LoadingDot);
             try
             {
-                string reply = await Task.Run(() => NativeSolverBridge.SolveTask(
+                await Task.Run(() => NativeSolverBridge.SolveTask(
                     _settings.Provider,
                     _settings.BaseUrl,
                     _settings.ApiKey,
                     _settings.Model,
                     string.Empty,
                     "Ответь ровно одним JSON-объектом: {\"ok\":true}",
-                    0.0));
-                SetStatus("API работает: " + reply, SuccessDot);
-                AppendLog("Тест API успешен: " + reply);
+                    0.0, null,
+                    (kind, value) => ReportModelProgress(requestId, ct, kind, value),
+                    report => ReportDiagnostic(requestId, ct, report)));
+                ct.ThrowIfCancellationRequested();
+                FinishModelRequest();
+                SetStatus("API работает. Диагностика обновлена.", SuccessDot);
+                AppendLog("Тест API успешен.");
+            }
+            catch (OperationCanceledException)
+            {
+                SetStatus("Проверка остановлена.", NeutralDot);
             }
             catch (Exception exc)
             {
@@ -394,7 +416,9 @@ namespace YandexSolver
             }
             finally
             {
-                TestApiButton.IsEnabled = true;
+                SetRunningState(false);
+                _runCts.Dispose();
+                _runCts = null;
             }
         }
 
@@ -548,7 +572,7 @@ namespace YandexSolver
             try
             {
                 var automation = new LessonAutomation(_cdp);
-                PageTaskState state = await automation.ExtractStateAsync(CancellationToken.None);
+                PageTaskState state = await automation.ExtractStateAsync(CancellationToken.None, false);
                 UpdateTaskPreview(state);
             }
             catch (Exception exc)
@@ -587,11 +611,173 @@ namespace YandexSolver
             {
                 _runCts.Cancel();
                 AppendLog("Запрошена остановка.");
+                ProgressBox.AppendText(Environment.NewLine + "Запрошена остановка. Новые действия выполняться не будут." + Environment.NewLine);
+            }
+        }
+
+        private int BeginModelRequest(string stage)
+        {
+            _requestId++;
+            _hasSummary = false;
+            ProgressBox.Text = stage + Environment.NewLine;
+            SolutionTabs.SelectedItem = ProgressTab;
+            return _requestId;
+        }
+
+        private void ReportModelProgress(int requestId, CancellationToken ct, string kind, string value)
+        {
+            if (ct.IsCancellationRequested || Dispatcher.HasShutdownStarted) return;
+            Dispatcher.Invoke(new Action(() =>
+            {
+                if (ct.IsCancellationRequested || requestId != _requestId) return;
+                if (kind == "request")
+                    ProgressBox.AppendText("Запрос отправлен: " + value + Environment.NewLine + "Ожидание ответа API..." + Environment.NewLine);
+                else if (kind == "summary_delta" || kind == "summary")
+                {
+                    if (kind == "summary" && _hasSummary) return;
+                    if (!_hasSummary) ProgressBox.AppendText(Environment.NewLine + "Резюме рассуждений от API (не внутренние мысли):" + Environment.NewLine);
+                    _hasSummary = true;
+                    ProgressBox.AppendText(value);
+                }
+                else if (kind == "stage")
+                    ProgressBox.AppendText(Environment.NewLine + (value == "summary_unsupported"
+                        ? "Провайдер не поддерживает резюме. Повтор без этой опции."
+                        : "Изображение отклонено. Повтор запроса только с текстом.") + Environment.NewLine);
+                ProgressBox.ScrollToEnd();
+            }));
+        }
+
+        private void ReportDiagnostic(int requestId, CancellationToken ct, ApiDiagnostic report)
+        {
+            if (ct.IsCancellationRequested || Dispatcher.HasShutdownStarted) return;
+            Dispatcher.Invoke(new Action(() =>
+            {
+                if (ct.IsCancellationRequested || requestId != _requestId) return;
+                _lastDiagnostic = report;
+                ApiDiagnosticBox.Text = report.ToReport();
+                CopyApiReportButton.IsEnabled = true;
+                ProgressBox.AppendText(Environment.NewLine + report.Result + Environment.NewLine);
+            }));
+        }
+
+        private void FinishModelRequest()
+        {
+            ProgressBox.AppendText(Environment.NewLine + "Ответ API получен." + Environment.NewLine);
+            if (!_hasSummary) ProgressBox.AppendText("API не предоставил резюме рассуждений. Внутренние мысли модели недоступны." + Environment.NewLine);
+            ProgressBox.ScrollToEnd();
+        }
+
+        private async Task ApproveAsync(string preview, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            ActionPreviewBox.Text = Redact(preview);
+            SolutionTabs.SelectedItem = ActionsTab;
+            if (!_settings.ConfirmActions)
+            {
+                AppendLog("Предпросмотр: " + preview);
+                await Task.Delay(700, ct);
+                return;
+            }
+            var pending = new TaskCompletionSource<bool>();
+            _pendingConfirmation = pending;
+            ConfirmButton.IsEnabled = true;
+            CancelPlanButton.IsEnabled = true;
+            SolutionCard.BringIntoView();
+            SetStatus("Проверьте действия и нажмите «Подтвердить».", LoadingDot);
+            try
+            {
+                using (ct.Register(() => pending.TrySetCanceled()))
+                {
+                    if (!await pending.Task) throw new OperationCanceledException();
+                }
+                ct.ThrowIfCancellationRequested();
+            }
+            finally
+            {
+                _pendingConfirmation = null;
+                ConfirmButton.IsEnabled = false;
+                CancelPlanButton.IsEnabled = false;
+            }
+        }
+
+        private void Confirm_Click(object sender, RoutedEventArgs e)
+        {
+            ConfirmButton.IsEnabled = false;
+            if (_pendingConfirmation != null) _pendingConfirmation.TrySetResult(true);
+        }
+
+        private void CancelPlan_Click(object sender, RoutedEventArgs e)
+        {
+            if (_pendingConfirmation != null) _pendingConfirmation.TrySetResult(false);
+        }
+
+        private async Task<PageTaskState> ValidatePlanAsync(LessonAutomation automation, string fingerprint, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            PageTaskState current = await automation.ExtractStateAsync(ct, false);
+            if (ActionPlan.GetFingerprint(current) != fingerprint)
+                throw new InvalidOperationException("Страница или ответы изменились после предпросмотра. Запустите решение заново.");
+            return current;
+        }
+
+        private async Task<string> ApplyPlannedAnswerAsync(LessonAutomation automation, PageTaskState state, string answer, CancellationToken ct)
+        {
+            ActionPlan plan = ActionPlan.Create(state, answer);
+            await ApproveAsync(plan.Preview, ct);
+            PageTaskState current = await ValidatePlanAsync(automation, plan.Fingerprint, ct);
+            return await automation.ApplyAnswerJsonAsync(current, plan.Json, ct);
+        }
+
+        private async Task<bool> ClickPlannedButtonAsync(LessonAutomation automation, string[] titles, CancellationToken ct)
+        {
+            string title = await automation.FindButtonAsync(titles, ct);
+            if (string.IsNullOrEmpty(title)) return false;
+            PageTaskState state = await automation.ExtractStateAsync(ct, false);
+            await ApproveAsync("Нажать кнопку «" + title + "». Другие действия не запланированы.", ct);
+            await ValidatePlanAsync(automation, ActionPlan.GetFingerprint(state), ct);
+            if (!await automation.ClickButtonAsync(new[] { title }, ct))
+                throw new InvalidOperationException("Кнопка изменилась или больше недоступна. Действие отменено.");
+            return true;
+        }
+
+        private async void Explain_Click(object sender, RoutedEventArgs e)
+        {
+            if (_runCts != null || !await EnsureConnectedAsync()) return;
+            ReadSettingsFromUi();
+            _runCts = new CancellationTokenSource();
+            CancellationToken ct = _runCts.Token;
+            SetRunningState(true);
+            try
+            {
+                var automation = new LessonAutomation(_cdp);
+                PageTaskState state = await automation.ExtractStateAsync(ct, false);
+                UpdateTaskPreview(state);
+                int requestId = BeginModelRequest("Условие прочитано без изменения страницы. Запрашиваю учебное объяснение.");
+                string answer = await automation.GenerateAnswerAsync(state, _settings, string.Empty, ct,
+                    (kind, value) => ReportModelProgress(requestId, ct, kind, value),
+                    report => ReportDiagnostic(requestId, ct, report), true);
+                var fields = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(answer);
+                if (fields == null || !fields.ContainsKey("explanation") || !(fields["explanation"] is string) || string.IsNullOrWhiteSpace((string)fields["explanation"]))
+                    throw new InvalidOperationException("Модель не вернула текст объяснения. Страница не изменена.");
+                ExplanationBox.Text = Redact((string)fields["explanation"]);
+                FinishModelRequest();
+                SolutionTabs.SelectedItem = ExplanationTab;
+                SolutionCard.BringIntoView();
+                SetStatus("Объяснение получено. Ответ на сайте не изменён и не отправлен.", SuccessDot);
+            }
+            catch (OperationCanceledException) { SetStatus("Объяснение отменено. Страница не изменена.", NeutralDot); }
+            catch (Exception exc) { SetStatus(exc.Message, ErrorDot); AppendLog(exc.Message); }
+            finally
+            {
+                SetRunningState(false);
+                _runCts.Dispose();
+                _runCts = null;
             }
         }
 
         private async Task RunSolverAsync(bool loopMode)
         {
+            if (_runCts != null) return;
             if (!await EnsureConnectedAsync())
             {
                 return;
@@ -611,12 +797,12 @@ namespace YandexSolver
                 for (int step = 1; step <= _settings.MaxSteps && !_runCts.IsCancellationRequested; step++)
                 {
                     SetStatus("Читаю задание со страницы...", LoadingDot);
-                    if (await automation.ClickButtonAsync(new[] { "продолжение", "ещё раз", "еще раз" }, _runCts.Token))
+                    if (await ClickPlannedButtonAsync(automation, new[] { "продолжение", "ещё раз", "еще раз" }, _runCts.Token))
                     {
                         AppendLog("Нажата кнопка перехода/повтора.");
                         await Task.Delay(450, _runCts.Token);
                     }
-                    PageTaskState state = await automation.ExtractStateAsync(_runCts.Token);
+                    PageTaskState state = await automation.ExtractStateAsync(_runCts.Token, false);
                     UpdateTaskPreview(state);
                     AppendLog(string.Format("[Шаг {0}] Элементов: {1} | Ответить: {2}", step, state.Controls.Count, state.HasSubmit));
 
@@ -624,7 +810,7 @@ namespace YandexSolver
                     {
                         if ((state.IsCorrectBanner || _settings.SkipTheory) && state.HasNext)
                         {
-                            await automation.ClickButtonAsync(new[] { "дальше", "далее", "продолжить" }, _runCts.Token);
+                            await ClickPlannedButtonAsync(automation, new[] { "дальше", "далее", "продолжить" }, _runCts.Token);
                             AppendLog("Нажато «Дальше».");
                             solvedCount++;
                             SolvedCounterText.Text = solvedCount.ToString(CultureInfo.InvariantCulture);
@@ -634,7 +820,7 @@ namespace YandexSolver
                         }
                         if (state.HasFinish)
                         {
-                            await automation.ClickButtonAsync(new[] { "завершить" }, _runCts.Token);
+                            await ClickPlannedButtonAsync(automation, new[] { "завершить" }, _runCts.Token);
                             AppendLog("Урок завершён.");
                             break;
                         }
@@ -644,12 +830,14 @@ namespace YandexSolver
 
                     string taskHash = AnswerCache.ComputeTaskHash(state);
                     string cachedAnswer;
+                    string answer;
                     string applied;
                     if (AnswerCache.TryGet(taskHash, _settings, out cachedAnswer))
                     {
-                        SetStatus("Применяю ответ из кэша...", LoadingDot);
-                        applied = await automation.ApplyAnswerJsonAsync(state, cachedAnswer, _runCts.Token);
-                        AppendLog("ИИ (кэш): " + cachedAnswer);
+                        SetStatus("Проверяю ответ из кэша...", LoadingDot);
+                        answer = cachedAnswer;
+                        BeginModelRequest("Ответ найден в локальном кэше. Запрос к API не выполнялся.");
+                        AppendLog("Ответ получен из кэша.");
                     }
                     else
                     {
@@ -663,9 +851,14 @@ namespace YandexSolver
                         {
                             AppendLog("Прикреплён скриншот задания (Vision).");
                         }
-                        applied = await automation.SolveAndApplyAsync(state, _settings, string.Empty, _runCts.Token);
-                        AppendLog("ИИ: " + automation.LastLlmResponse);
+                        int requestId = BeginModelRequest("Условие прочитано. Подготовлен запрос к модели «" + Redact(_settings.Model) + "».");
+                        CancellationToken ct = _runCts.Token;
+                        answer = await automation.GenerateAnswerAsync(state, _settings, string.Empty, ct,
+                            (kind, value) => ReportModelProgress(requestId, ct, kind, value),
+                            report => ReportDiagnostic(requestId, ct, report));
+                        FinishModelRequest();
                     }
+                    applied = await ApplyPlannedAnswerAsync(automation, state, answer, _runCts.Token);
                     AppendLog("Применено: " + applied);
 
                     if (state.HasSubmit)
@@ -674,7 +867,7 @@ namespace YandexSolver
                         {
                             await Task.Delay(_settings.SubmitDelayMs, _runCts.Token);
                         }
-                        await automation.ClickButtonAsync(new[] { "ответить", "проверить" }, _runCts.Token);
+                        await ClickPlannedButtonAsync(automation, new[] { "ответить", "проверить" }, _runCts.Token);
                         AppendLog("Нажато «Ответить».");
                     }
 
@@ -684,31 +877,36 @@ namespace YandexSolver
                     if (after.IsErrorBanner && _settings.RetryOnWrong && after.HasSubmit)
                     {
                         AppendLog("Ответ не принят, пробую ещё раз...");
-                        string retryApplied = await automation.SolveAndApplyAsync(
+                        int requestId = BeginModelRequest("Ответ не принят сайтом. Запрашиваю повторную проверку решения.");
+                        CancellationToken ct = _runCts.Token;
+                        answer = await automation.GenerateAnswerAsync(
                             after,
                             _settings,
                             "Предыдущий ответ был отмечен как неверный, перепроверь расчёт.",
-                            _runCts.Token);
-                        AppendLog("ИИ (повтор): " + automation.LastLlmResponse);
+                            ct,
+                            (kind, value) => ReportModelProgress(requestId, ct, kind, value),
+                            report => ReportDiagnostic(requestId, ct, report));
+                        FinishModelRequest();
+                        string retryApplied = await ApplyPlannedAnswerAsync(automation, after, answer, ct);
                         AppendLog("Повторный ответ: " + retryApplied);
                         if (_settings.SubmitDelayMs > 0)
                         {
                             await Task.Delay(_settings.SubmitDelayMs, _runCts.Token);
                         }
-                        await automation.ClickButtonAsync(new[] { "ответить", "проверить" }, _runCts.Token);
+                        await ClickPlannedButtonAsync(automation, new[] { "ответить", "проверить" }, _runCts.Token);
                         await Task.Delay(1600, _runCts.Token);
-                        after = await automation.ExtractStateAsync(_runCts.Token);
+                        after = await automation.ExtractStateAsync(_runCts.Token, false);
                     }
 
                     if (after.IsErrorBanner || after.HasRetry)
                     {
-                        AppendLog("Ответ неверный (кнопка «Ещё раз»). Остановлено.");
+                        AppendLog(after.HasRetry ? "Ответ неверный (кнопка «Ещё раз»). Остановлено." : "Ответ неверный. Остановлено.");
                         break;
                     }
 
-                    if (after.IsCorrectBanner || after.HasNext || after.HasFinish)
+                    if (!after.IsErrorBanner && (after.IsCorrectBanner || after.HasNext || after.HasFinish))
                     {
-                        AnswerCache.Save(taskHash, automation.LastLlmResponse, _settings);
+                        AnswerCache.Save(taskHash, answer, _settings);
                     }
 
                     solvedCount++;
@@ -721,14 +919,14 @@ namespace YandexSolver
 
                     if (after.HasNext && (_settings.AutoAdvance || loopMode))
                     {
-                        await automation.ClickButtonAsync(new[] { "дальше", "далее", "продолжить" }, _runCts.Token);
+                        await ClickPlannedButtonAsync(automation, new[] { "дальше", "далее", "продолжить" }, _runCts.Token);
                         AppendLog("Переход дальше.");
                         if (!loopMode) break;
                         await Task.Delay(_settings.StepDelayMs, _runCts.Token);
                     }
                     else if (after.HasFinish && loopMode)
                     {
-                        await automation.ClickButtonAsync(new[] { "завершить" }, _runCts.Token);
+                        await ClickPlannedButtonAsync(automation, new[] { "завершить" }, _runCts.Token);
                         AppendLog("Урок завершён.");
                         break;
                     }
@@ -770,13 +968,13 @@ namespace YandexSolver
             for (int i = 0; i < 8; i++)
             {
                 await Task.Delay(450, ct);
-                latest = await automation.ExtractStateAsync(ct);
+                latest = await automation.ExtractStateAsync(ct, false);
                 if (latest.HasNext || latest.HasFinish || latest.IsErrorBanner || latest.IsCorrectBanner)
                 {
                     break;
                 }
             }
-            return latest ?? await automation.ExtractStateAsync(ct);
+            return latest ?? await automation.ExtractStateAsync(ct, false);
         }
 
         private void SetRunningState(bool running)
@@ -784,17 +982,21 @@ namespace YandexSolver
             SolveStepButton.IsEnabled = !running;
             AutoRunButton.IsEnabled = !running;
             StopButton.IsEnabled = running;
+            ExplainButton.IsEnabled = !running;
+            TestApiButton.IsEnabled = !running;
+            ConfirmActionsCheck.IsEnabled = !running;
+            ConnectButton.IsEnabled = !running;
         }
 
         private void SetStatus(string text, Brush dot)
         {
-            StatusText.Text = text;
+            StatusText.Text = Redact(text);
             StatusDot.Fill = dot ?? NeutralDot;
         }
 
         private void AppendLog(string line)
         {
-            LogBox.AppendText(string.Format("[{0:HH:mm:ss}] {1}{2}", DateTime.Now, line, Environment.NewLine));
+            LogBox.AppendText(string.Format("[{0:HH:mm:ss}] {1}{2}", DateTime.Now, Redact(line), Environment.NewLine));
             LogBox.ScrollToEnd();
         }
 
@@ -803,9 +1005,85 @@ namespace YandexSolver
             LogBox.Clear();
         }
 
+        private string Redact(string text)
+        {
+            text = ApiDiagnostic.Redact(text, _settings != null ? _settings.ApiKey : null);
+            if (ApiKeyPasswordBox != null) text = ApiDiagnostic.Redact(text, ApiKeyPasswordBox.Password);
+            if (ApiKeyPlainBox != null) text = ApiDiagnostic.Redact(text, ApiKeyPlainBox.Text);
+            return text;
+        }
+
+        private void CopyApiReport_Click(object sender, RoutedEventArgs e)
+        {
+            if (_lastDiagnostic == null) return;
+            Clipboard.SetText(Redact(_lastDiagnostic.ToReport()));
+            SetStatus("Отчёт API скопирован без ключей и содержимого задания.", SuccessDot);
+        }
+
+        private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
+        {
+            CheckUpdatesButton.IsEnabled = false;
+            DownloadUpdateButton.IsEnabled = false;
+            VersionText.Text = "Установлена: " + ReleaseClient.InstalledVersion.ToString(3) + " · Проверка GitHub...";
+            try
+            {
+                _latestRelease = await ReleaseClient.CheckAsync();
+                VersionText.Text = "Установлена: " + ReleaseClient.InstalledVersion.ToString(3) +
+                    " · Доступная: " + _latestRelease.Version.ToString(3) +
+                    (_latestRelease.IsNewer ? " · Есть обновление" : " · Обновление не требуется");
+                ReleaseNotesBox.Text = string.IsNullOrWhiteSpace(_latestRelease.Notes) ? "У релиза нет описания изменений." : _latestRelease.Notes;
+                if (_latestRelease.IsNewer && !_latestRelease.CanDownload)
+                    ReleaseNotesBox.AppendText(Environment.NewLine + "Нет EXE с проверяемой SHA-256. Автоматическая загрузка недоступна.");
+                DownloadUpdateButton.IsEnabled = _latestRelease.CanDownload;
+            }
+            catch (Exception exc)
+            {
+                _latestRelease = null;
+                VersionText.Text = "Установлена: " + ReleaseClient.InstalledVersion.ToString(3) + " · Проверка не удалась";
+                ReleaseNotesBox.Text = "Не удалось получить релиз с GitHub. Проверьте подключение или повторите позже.";
+                AppendLog("Проверка обновления: " + exc.Message);
+            }
+            finally { CheckUpdatesButton.IsEnabled = true; }
+        }
+
+        private async void DownloadUpdate_Click(object sender, RoutedEventArgs e)
+        {
+            ReleaseClient release = _latestRelease;
+            if (release == null || !release.CanDownload) return;
+            if (MessageBox.Show(this, "Скачать версию " + release.Version.ToString(3) + " с GitHub? Файл будет проверен по SHA-256. Текущая программа не будет заменена или запущена автоматически.",
+                "Обновление EduTools", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+            var dialog = new Microsoft.Win32.SaveFileDialog
+            {
+                FileName = "YandexSolver-" + release.Version.ToString(3) + ".exe",
+                Filter = "Приложение Windows (*.exe)|*.exe",
+                DefaultExt = ".exe"
+            };
+            if (dialog.ShowDialog(this) != true) return;
+            if (string.Equals(Path.GetFullPath(dialog.FileName), Path.GetFullPath(Process.GetCurrentProcess().MainModule.FileName), StringComparison.OrdinalIgnoreCase))
+            {
+                SetStatus("Выберите другой файл. Запущенную программу нельзя перезаписать.", ErrorDot);
+                return;
+            }
+            DownloadUpdateButton.IsEnabled = false;
+            CheckUpdatesButton.IsEnabled = false;
+            try
+            {
+                SetStatus("Скачиваю обновление с GitHub...", LoadingDot);
+                await release.DownloadAsync(dialog.FileName);
+                SetStatus("Обновление сохранено и SHA-256 проверена. Закройте текущую программу и запустите новый EXE.", SuccessDot);
+                MessageBox.Show(this, "Обновление сохранено:\n" + dialog.FileName + "\n\nSHA-256 проверена. Закройте текущую программу и запустите новый файл.", "Обновление загружено", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception exc) { SetStatus("Обновление не сохранено: " + exc.Message, ErrorDot); }
+            finally
+            {
+                CheckUpdatesButton.IsEnabled = true;
+                DownloadUpdateButton.IsEnabled = release.CanDownload;
+            }
+        }
+
         private async void CopyBugReport_Click(object sender, RoutedEventArgs e)
         {
-            var sb = new System.Text.StringBuilder();
+            var sb = new StringBuilder();
             sb.AppendLine("=== ЗАДАНИЕ ===");
             sb.AppendLine(TaskPreviewBox.Text);
             sb.AppendLine();
@@ -828,7 +1106,7 @@ namespace YandexSolver
                     sb.AppendLine(ex.Message);
                 }
             }
-            Clipboard.SetText(sb.ToString());
+            Clipboard.SetText(Redact(sb.ToString()));
             AppendLog("DOM и лог скопированы в буфер обмена.");
         }
 

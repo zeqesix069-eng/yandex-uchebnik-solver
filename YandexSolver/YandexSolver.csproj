@@ -9,6 +9,7 @@
     <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
     <FileAlignment>512</FileAlignment>
     <ApplicationIcon>app.ico</ApplicationIcon>
+    <NativeCorePath Condition=" '$(NativeCorePath)' == '' ">..\build\Release\SolverCore.dll</NativeCorePath>
     <ProjectTypeGuids>{60dc8134-eba5-43b8-bcc9-bb4bc16c2548};{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}</ProjectTypeGuids>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|x64' ">
@@ -44,6 +45,9 @@
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="AnswerCache.cs" />
+    <Compile Include="ActionPlan.cs" />
+    <Compile Include="ApiDiagnostic.cs" />
+    <Compile Include="AssemblyInfo.cs" />
     <Compile Include="AppSettings.cs" />
     <Compile Include="CdpClient.cs" />
     <Compile Include="CertificateResolver.cs" />
@@ -55,10 +59,11 @@
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="NativeSolverBridge.cs" />
+    <Compile Include="ReleaseClient.cs" />
     <Compile Include="ThemeManager.cs" />
   </ItemGroup>
   <ItemGroup>
-    <EmbeddedResource Include="..\build\Release\SolverCore.dll">
+    <EmbeddedResource Include="$(NativeCorePath)">
       <LogicalName>SolverCore.dll</LogicalName>
     </EmbeddedResource>
   </ItemGroup>

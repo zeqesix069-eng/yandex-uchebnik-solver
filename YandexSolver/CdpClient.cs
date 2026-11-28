@@ -207,6 +207,29 @@ namespace YandexSolver
             return string.Empty;
         }
 
+        public async Task<string> CaptureClipBase64Async(double x, double y, double width, double height, CancellationToken ct)
+        {
+            var p = new Dictionary<string, object>
+            {
+                { "format", "png" },
+                { "clip", new Dictionary<string, object>
+                    {
+                        { "x", Math.Max(0, x) },
+                        { "y", Math.Max(0, y) },
+                        { "width", Math.Max(1, width) },
+                        { "height", Math.Max(1, height) },
+                        { "scale", 2 }
+                    }
+                }
+            };
+            Dictionary<string, object> res = await SendCommandAsync("Page.captureScreenshot", p, ct).ConfigureAwait(false);
+            if (res != null && res.ContainsKey("data") && res["data"] != null)
+            {
+                return Convert.ToString(res["data"]);
+            }
+            return string.Empty;
+        }
+
         public async Task ClickAtAsync(int x, int y, CancellationToken ct)
         {
             await DispatchMouseAsync("mouseMoved", x, y, "none", 0, ct).ConfigureAwait(false);
