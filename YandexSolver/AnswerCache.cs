@@ -16,6 +16,7 @@ namespace YandexSolver
             if (state == null) return string.Empty;
             var sb = new StringBuilder();
             sb.AppendLine(state.QuestionText ?? string.Empty);
+            if (state.IsImageChoice) sb.Append("I|").AppendLine(state.ImageChoiceSource);
             foreach (TaskControl c in state.Controls)
             {
                 sb.Append(c.Kind).Append('|').AppendLine(c.Label);

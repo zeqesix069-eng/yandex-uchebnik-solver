@@ -28,7 +28,7 @@ if ($Ui) {
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if (-not $browser) { throw "Edge or Chrome is required for UI checks." }
     $wpf = Join-Path $framework "WPF"
-    & $compiler /nologo /target:exe /platform:x64 "/out:$out\edutools-ui-checks.exe" "/reference:$assembly" "/reference:$wpf\PresentationFramework.dll" "/reference:$wpf\PresentationCore.dll" "/reference:$wpf\WindowsBase.dll" /reference:System.Xaml.dll (Join-Path $PSScriptRoot "UiChecks.cs")
+    & $compiler /nologo /target:exe /platform:x64 "/out:$out\edutools-ui-checks.exe" "/reference:$assembly" "/reference:$wpf\PresentationFramework.dll" "/reference:$wpf\PresentationCore.dll" "/reference:$wpf\WindowsBase.dll" /reference:System.Xaml.dll /reference:System.Web.Extensions.dll (Join-Path $PSScriptRoot "UiChecks.cs") (Join-Path $PSScriptRoot "DragChecks.cs") (Join-Path $PSScriptRoot "HighlightChecks.cs") (Join-Path $PSScriptRoot "ImageChoiceChecks.cs")
     if ($LASTEXITCODE -ne 0) { throw "UI check compilation failed." }
     & python (Join-Path $PSScriptRoot "UiServer.py") $browser $out
     if ($LASTEXITCODE -ne 0) { throw "WPF or CDP checks failed." }

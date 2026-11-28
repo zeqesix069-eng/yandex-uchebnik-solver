@@ -1,0 +1,139 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+body { margin: 0; padding: 20px; font: 20px Arial; }
+.marker-dragimage { position: relative; width: 795px; height: 526px; }
+.marker-dragimage__background { position: absolute; width: 795px; height: 526px; }
+.marker-dragimage__field { position: absolute; width: 0; height: 0; }
+.marker-dragimage__choice { position: absolute; display: block; padding: 8px; border: 1px solid #aaa; background: white; transform: translate(-50%, -50%); cursor: pointer; user-select: none; white-space: nowrap; }
+.marker-dragimage__text-content { cursor: pointer; }
+.marker-dragimage__source { position: absolute; left: 710px; top: 100px; }
+.marker-dragimage__preview { width: 170px; height: 46px; }
+button { font: inherit; }
+</style>
+<main class="problem__block-list">
+<p>Распредели пароли по группам.</p>
+<div class="marker-dragimage">
+<img class="marker-dragimage__background" alt="">
+<div class="marker-dragimage__source"><div class="marker-dragimage__preview"><span class="marker-dragimage__choice marker-dragimage__choice_type_text"><span class="marker-dragimage__text-content">journal837VK!</span></span><img alt=""></div></div>
+<div id="cards"></div>
+</div>
+<button onclick="submissions++">Ответить</button>
+</main>
+<script>
+var submissions = 0;
+var drops = [];
+var presses = 0;
+var rejectDrops = false;
+var fixtureReady = false;
+var root = document.querySelector('.marker-dragimage');
+var cards = document.getElementById('cards');
+var fields = [];
+var background = document.createElement('canvas');
+background.width = 795;
+background.height = 526;
+var context = background.getContext('2d');
+context.fillStyle = 'white';
+context.fillRect(0, 0, 795, 526);
+context.fillStyle = '#d8e6f4';
+context.fillRect(0, 134, 600, 392);
+context.fillStyle = '#172333';
+context.font = '24px Arial';
+context.textAlign = 'center';
+context.fillText('Устойчивые', 150, 157);
+context.fillText('Неустойчивые', 450, 157);
+document.querySelector('.marker-dragimage__background').src = background.toDataURL();
+for (var column = 0; column < 2; column++) {
+    for (var row = 0; row < 7; row++) {
+        var field = document.createElement('div');
+        field.className = 'marker-dragimage__field';
+        field.style.left = (150 + column * 300 - (column === 0 && row === 2 ? 13 : 0)) + 'px';
+        field.style.top = (193 + row * 50) + 'px';
+        root.insertBefore(field, cards);
+        fields.push(field);
+    }
+}
+var passwords = ['qwerty', 'pass1234', 'kasd21HJ142', 'Kevin123', 'myPassword', 'Tsoiisalive', 'Adventure549GOO%', '8900231234112', 'journal837VK!'];
+passwords.forEach(function(text, index) {
+    var card = document.createElement('span');
+    card.className = 'marker-dragimage__choice marker-dragimage__choice_type_text';
+    var content = document.createElement('span');
+    content.className = 'marker-dragimage__text-content';
+    content.textContent = text;
+    card.appendChild(content);
+    card.dataset.name = text;
+    card.dataset.home = index;
+    card.dataset.target = '';
+    cards.appendChild(card);
+});
+function place(card, target) {
+    card.dataset.target = String(target);
+    card.classList.add('marker-dragimage__choice_in-answer');
+    card.style.left = fields[target].style.left;
+    card.style.top = fields[target].style.top;
+}
+function repack() {
+    Array.from(cards.children).filter(function(card) { return card.dataset.target === ''; }).forEach(function(card, index) {
+        card.style.left = (80 + index % 4 * 183) + 'px';
+        card.style.top = (24 + Math.floor(index / 4) * 44) + 'px';
+    });
+}
+place(cards.children[6], 1);
+repack();
+if (location.search.indexOf('images=1') >= 0) {
+    var old = cards.lastElementChild;
+    var image = document.createElement('img');
+    var canvas = document.createElement('canvas');
+    canvas.width = 130;
+    canvas.height = 30;
+    var pen = canvas.getContext('2d');
+    pen.fillStyle = 'white';
+    pen.fillRect(0, 0, 130, 30);
+    pen.fillStyle = 'black';
+    pen.font = '22px Arial';
+    pen.fillText('image card', 4, 24);
+    image.className = 'marker-dragimage__choice';
+    image.style.cssText = old.style.cssText;
+    image.dataset.name = 'image card';
+    image.dataset.target = '';
+    image.src = canvas.toDataURL();
+    old.replaceWith(image);
+}
+var hidden = document.createElement('span');
+hidden.className = 'marker-dragimage__choice';
+hidden.style.display = 'none';
+hidden.textContent = 'hidden card';
+root.appendChild(hidden);
+var hiddenField = document.createElement('div');
+hiddenField.className = 'marker-dragimage__field';
+hiddenField.style.display = 'none';
+root.appendChild(hiddenField);
+var active = null;
+root.addEventListener('mousedown', function(event) {
+    var card = event.target.closest('.marker-dragimage__choice');
+    if (!card || card.parentElement !== cards) return;
+    active = card;
+    presses++;
+    card.classList.add('marker-dragimage__choice_dragging');
+    event.preventDefault();
+});
+document.addEventListener('mouseup', function(event) {
+    if (!active) return;
+    var card = active;
+    active = null;
+    card.classList.remove('marker-dragimage__choice_dragging');
+    if (rejectDrops) return;
+    var target = fields.findIndex(function(field) {
+        var box = field.getBoundingClientRect();
+        return Math.hypot(event.clientX - box.left, event.clientY - box.top) < 18;
+    });
+    if (target < 0) return;
+    if (Array.from(cards.children).some(function(other) { return other !== card && other.dataset.target === String(target); })) return;
+    place(card, target);
+    drops.push({ name: card.dataset.name, target: target });
+    cards.appendChild(cards.firstElementChild);
+    root.style.marginTop = (drops.length * 4) + 'px';
+    repack();
+});
+Promise.all(Array.from(document.images).filter(function(image) { return image.src; }).map(function(image) { return image.decode(); })).then(function() { fixtureReady = true; });
+</script>

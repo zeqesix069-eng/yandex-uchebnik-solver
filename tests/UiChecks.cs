@@ -94,8 +94,19 @@ internal static class UiChecks
                     if (DateTime.UtcNow > readyBy) throw new TimeoutException("Fixture task did not load: " + Convert.ToString(await Evaluate("location.href")));
                     await Task.Delay(50);
                 }
+                Check(Control<CheckBox>("HighlightsCheck").IsChecked != true && !cdp.Highlights.IsVisible, "page highlighting is opt-in on application start");
+                Control<CheckBox>("HighlightsCheck").IsChecked = true;
+                await WaitUntil(() => Control<CheckBox>("HighlightsCheck").IsEnabled);
+                Check(cdp.Highlights.IsVisible && (bool)await Evaluate("!!document.getElementById('edutools-highlights')"), "WPF highlight toggle recognizes and marks the current task");
+                Control<CheckBox>("HighlightsCheck").IsChecked = false;
+                await WaitUntil(() => Control<CheckBox>("HighlightsCheck").IsEnabled);
+                Check(!cdp.Highlights.IsVisible && !(bool)await Evaluate("!!document.getElementById('edutools-highlights')"), "WPF toggle removes page highlights immediately");
+                Control<CheckBox>("HighlightsCheck").IsChecked = true;
+                await WaitUntil(() => Control<CheckBox>("HighlightsCheck").IsEnabled);
+                Capture(Path.Combine(args[1], "edutools-highlight-toggle.png"));
                 Task run = (Task)Invoke("RunSolverAsync", false);
                 await WaitForFields();
+                Check(!Control<CheckBox>("HighlightsCheck").IsEnabled && !Control<Button>("RefreshTaskButton").IsEnabled && !Control<Button>("ConnectButton").IsEnabled, "conflicting recognition controls are disabled during a pending plan");
                 Check(Convert.ToString(await Evaluate("document.getElementById('answer').value")) == string.Empty, "confirmation prevents field filling");
                 Check(Convert.ToInt32(await Evaluate("submissions")) == 0, "confirmation prevents submission");
                 Check(!(bool)await Evaluate("document.querySelector('details').open"), "recognition does not expand page hints");
@@ -165,8 +176,72 @@ internal static class UiChecks
                 ((FrameworkElement)Control<FrameworkElement>("VersionText").Parent).BringIntoView();
                 await Task.Delay(100);
                 Capture(Path.Combine(args[1], "edutools-updates.png"));
+                await DragChecks.Run(cdp, args[2], args[1]);
+                await HighlightChecks.Run(cdp, args[2], args[1]);
+                await ImageChoiceChecks.Run(cdp, args[2], args[1]);
+                await cdp.SendCommandAsync("Page.navigate", new System.Collections.Generic.Dictionary<string, object> { { "url", new Uri(new Uri(args[2]), "/dragimage").AbsoluteUri } }, CancellationToken.None);
+                DateTime dragReadyBy = DateTime.UtcNow.AddSeconds(10);
+                while (!(bool)await Evaluate("!!window.fixtureReady && !location.search"))
+                {
+                    if (DateTime.UtcNow > dragReadyBy) throw new TimeoutException("UI drag fixture did not load.");
+                    await Task.Delay(30);
+                }
+                Control<RadioButton>("WorkTabRadio").IsChecked = true;
+                run = (Task)Invoke("RunSolverAsync", false);
+                await WaitUntil(() => Control<Button>("ConfirmButton").IsEnabled && Control<TextBox>("ActionPreviewBox").Text.Contains("Перенести"));
+                Check(Convert.ToInt32(await Evaluate("presses")) == 0, "drag preview requires confirmation before mouse input");
+                Check(Control<TextBox>("TaskPreviewBox").Text.Contains("Карточек для перетаскивания: 9 · Мест: 14"), "drag task preview shows cards and slots instead of eighteen fields");
+                Check((bool)await Evaluate("document.getElementById('edutools-highlights').shadowRoot.querySelectorAll('.frame').length===23"), "solver recognition refreshes the enabled overlay for the next task");
+                Control<TabItem>("ActionsTab").IsSelected = true;
+                Capture(Path.Combine(args[1], "edutools-drag-actions.png"));
+                await Evaluate("cards.firstElementChild.style.left='110px';true");
+                Invoke("Confirm_Click", null, new RoutedEventArgs());
+                await run;
+                Check(Control<TextBlock>("StatusText").Text.Contains("изменились") && Convert.ToInt32(await Evaluate("presses")) == 0, "manual card movement invalidates the confirmed preview before dragging");
+                run = (Task)Invoke("RunSolverAsync", false);
+                await WaitUntil(() => Control<Button>("ConfirmButton").IsEnabled && Control<TextBox>("ActionPreviewBox").Text.Contains("Перенести"));
+                Invoke("Confirm_Click", null, new RoutedEventArgs());
+                await WaitForSubmit();
+                Check(Convert.ToInt32(await Evaluate("drops.length")) == 9 && Convert.ToInt32(await Evaluate("submissions")) == 0, "confirmed drag plan moves nine cards but waits for separate submit approval");
+                Invoke("CancelPlan_Click", null, new RoutedEventArgs());
+                await run;
+                await cdp.SendCommandAsync("Page.navigate", new System.Collections.Generic.Dictionary<string, object> { { "url", new Uri(new Uri(args[2]), "/imagechoice").AbsoluteUri } }, CancellationToken.None);
+                DateTime imageReadyBy = DateTime.UtcNow.AddSeconds(10);
+                while (!(bool)await Evaluate("!!window.fixtureReady && !!document.getElementById('picture')"))
+                {
+                    if (DateTime.UtcNow > imageReadyBy) throw new TimeoutException("UI image region fixture did not load.");
+                    await Task.Delay(30);
+                }
+                run = (Task)Invoke("RunSolverAsync", false);
+                await WaitUntil(() => Control<Button>("ConfirmButton").IsEnabled && Control<TextBox>("ActionPreviewBox").Text.Contains("Отметить область"));
+                Check(Control<TextBox>("TaskPreviewBox").Text.Contains("Областей для выбора на картинке: 9"), "image task preview identifies nine click regions rather than ordinary fields");
+                Check(Control<TextBox>("ActionPreviewBox").Text.Contains("Отметить область 1") && Control<TextBox>("ActionPreviewBox").Text.Contains("Снять отметку с области 2"), "image action preview describes both selecting and clearing areas");
+                Check((bool)await Evaluate("presses===0 && submissions===0"), "image preview requires confirmation before native clicks");
+                Check((bool)await Evaluate("document.getElementById('edutools-highlights').shadowRoot.querySelectorAll('.region').length===9"), "solver refreshes region highlights for image tasks");
+                Capture(Path.Combine(args[1], "edutools-image-actions.png"));
+                await Evaluate("selected.add(0);renderAreas();true");
+                Invoke("Confirm_Click", null, new RoutedEventArgs());
+                await run;
+                Check(Control<TextBlock>("StatusText").Text.Contains("изменились") && Convert.ToInt32(await Evaluate("presses")) == 0, "manual region selection invalidates a pending WPF preview");
+                await Evaluate("selected=new Set([1,4]);renderAreas();true");
+                run = (Task)Invoke("RunSolverAsync", false);
+                await WaitUntil(() => Control<Button>("ConfirmButton").IsEnabled && Control<TextBox>("ActionPreviewBox").Text.Contains("Отметить область"));
+                await Evaluate("picture.style.width='87%';scrollTo(0,160);true");
+                Invoke("Confirm_Click", null, new RoutedEventArgs());
+                await WaitForSubmit();
+                Check((bool)await Evaluate("Array.from(selected).sort().join(',')==='0,4,8' && presses===3 && submissions===0"), "unchanged image preview survives responsive layout changes and applies exactly three native clicks");
+                Check(Control<TextBox>("ActionPreviewBox").Text.Contains("Ответить"), "image submission still requires separate approval");
+                Invoke("CancelPlan_Click", null, new RoutedEventArgs());
+                await run;
+                Check(Convert.ToInt32(await Evaluate("submissions")) == 0, "cancelling image submit preserves the selected areas without sending the answer");
+                using (var observer = new CdpClient())
+                {
+                    await observer.ConnectAsync(CdpClient.FindTargetWebSocketUrl(int.Parse(args[0])), CancellationToken.None);
+                    window.Close();
+                    await WaitUntil(() => !cdp.IsConnected);
+                    Check(!(bool)await observer.EvaluateAsync("!!document.getElementById('edutools-highlights')||!!window.__edutoolsHighlights", CancellationToken.None), "application close clears the overlay before disconnecting CDP");
+                }
                 Console.WriteLine("PASS: " + passed + " real WPF/CDP interaction checks");
-                window.Close();
                 app.Shutdown(0);
             }
             catch (Exception error)

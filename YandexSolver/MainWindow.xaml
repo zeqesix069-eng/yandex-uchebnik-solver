@@ -133,16 +133,17 @@
                                 <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                                 <Border Style="{StaticResource Card}" Padding="0" MinHeight="246">
                                     <Grid>
-                                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
                                         <DockPanel Margin="17,12,12,8">
-                                            <Button DockPanel.Dock="Right" Content="&#xE72C;" Style="{StaticResource IconButton}" ToolTip="Обновить задание" AutomationProperties.Name="Обновить задание" Click="RefreshTask_Click" />
+                                            <Button x:Name="RefreshTaskButton" DockPanel.Dock="Right" Content="&#xE72C;" Style="{StaticResource IconButton}" ToolTip="Обновить задание" AutomationProperties.Name="Обновить задание" Click="RefreshTask_Click" />
                                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0">
                                                 <TextBlock Text="Шагов" Style="{StaticResource Hint}" FontSize="12" VerticalAlignment="Center" Margin="0,0,5,0" />
                                                 <TextBlock x:Name="SolvedCounterText" Text="0" FontFamily="Consolas" FontSize="14" VerticalAlignment="Center" />
                                             </StackPanel>
                                             <TextBlock Text="Текущее задание" Style="{StaticResource SectionTitle}" />
                                         </DockPanel>
-                                        <Grid Grid.Row="1" Margin="17,0,17,10">
+                                        <CheckBox x:Name="HighlightsCheck" Grid.Row="1" Content="Подсветить элементы на странице" Style="{StaticResource DarkCheckBoxStyle}" Margin="17,0,17,8" Checked="Highlights_Changed" Unchecked="Highlights_Changed" ToolTip="Поля синие, карточки коричневые, места зелёные. Номера соответствуют распознанным элементам." />
+                                        <Grid Grid.Row="2" Margin="17,0,17,10">
                                             <TextBox x:Name="TaskPreviewBox" Style="{StaticResource OutputBox}" Background="Transparent" BorderThickness="0" Padding="0,4" />
                                             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="8,10" IsHitTestVisible="False">
                                                 <StackPanel.Style>

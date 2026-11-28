@@ -91,12 +91,12 @@ namespace YandexSolver
             return resProp != null ? resProp.GetValue(task, null) : null;
         }
 
-        public static Task<string> RecognizePngBase64Async(string dataUrlOrBase64)
+        public static Task<string> RecognizePngBase64Async(string dataUrlOrBase64, bool preferRussian = false)
         {
-            return Task.Run(() => RecognizeSync(dataUrlOrBase64));
+            return Task.Run(() => RecognizeSync(dataUrlOrBase64, preferRussian));
         }
 
-        private static string RecognizeSync(string dataUrlOrBase64)
+        private static string RecognizeSync(string dataUrlOrBase64, bool preferRussian)
         {
             if (string.IsNullOrEmpty(dataUrlOrBase64) || StreamType == null || DataWriterType == null || DecoderType == null || SoftwareBitmapType == null || OcrResultType == null)
             {
@@ -153,7 +153,7 @@ namespace YandexSolver
                 {
                     MethodInfo recMethod = OcrEngineType.GetMethod("RecognizeAsync");
                     string ruText = ExtractText(AwaitWinRt(recMethod.Invoke(engine, new[] { bitmap }), OcrResultType));
-                    if (EnEngine != null && !ReferenceEquals(engine, EnEngine))
+                    if (EnEngine != null && !ReferenceEquals(engine, EnEngine) && (!preferRussian || string.IsNullOrEmpty(ruText)))
                     {
                         string enText = ExtractText(AwaitWinRt(recMethod.Invoke(EnEngine, new[] { bitmap }), OcrResultType));
                         if (string.IsNullOrEmpty(ruText) || (!string.IsNullOrEmpty(enText) && LooksLikeCodeOrAscii(enText)))

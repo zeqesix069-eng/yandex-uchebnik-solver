@@ -15,7 +15,16 @@ from ApiChecks import event, response
 class FixtureServer(BaseHTTPRequestHandler):
     def do_GET(self):
         html = """<!doctype html><meta charset="utf-8"><style>body{font:20px Arial;padding:40px}input,button{font:20px Arial;padding:10px;margin:12px}details{margin:20px}</style><main class="problem__block-list"><p>Сколько будет 2 + 2?</p><label for="answer">Ответ</label><input id="answer" type="text"><details><summary>Подсказка</summary><p>Сложение чисел</p></details><button id="submit" onclick="submissions++;document.getElementById('verdict').textContent='Правильно'">Ответить</button><p id="verdict"></p></main><script>var submissions=0;</script>"""
-        data = html.encode("utf-8")
+        if self.path.startswith("/frame"):
+            html = '<!doctype html><meta charset="utf-8"><iframe src="/task" style="width:900px;height:650px;border:0"></iframe>'
+        if self.path.startswith("/imageframe"):
+            html = '<!doctype html><meta charset="utf-8"><body style="margin:0;padding:260px 35px;min-height:1900px"><iframe src="/imagechoice" style="width:650px;height:420px;border:3px solid #ccc"></iframe>'
+        if self.path.startswith("/dragimage"):
+            data = pathlib.Path(__file__).with_name("DragImage.html").read_bytes()
+        elif self.path.startswith("/imagechoice"):
+            data = pathlib.Path(__file__).with_name("ImageChoice.html").read_bytes()
+        else:
+            data = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -27,6 +36,11 @@ class FixtureServer(BaseHTTPRequestHandler):
         self.server.requests.append(body)
         explanation = "explanation" in body.get("instructions", "")
         answer = {"explanation": "Сложите 2 и 2. Получится 4. Проверьте сложением единиц."} if explanation else {"type": "inputs", "values": ["4"]}
+        if not explanation and "Перетаскиваемые карточки" in json.dumps(body, ensure_ascii=False):
+            answer = {"type": "drag", "moves": [{"itemIndex": index, "targetIndex": slot}
+                      for index, slot in enumerate([1, 2, 3, 4, 7, 8, 0, 9, 10])]}
+        if not explanation and "Области для выбора на картинке" in json.dumps(body, ensure_ascii=False):
+            answer = {"type": "choice", "indices": [0, 4, 8]}
         stream = event("response.reasoning_summary_text.delta", delta="Краткое резюме: проверка сложения.")
         stream += event("response.reasoning_text.delta", delta="hidden reasoning")
         stream += event("response.completed", response=response(json.dumps(answer, ensure_ascii=False)))
@@ -65,7 +79,7 @@ try:
             if time.monotonic() > deadline:
                 raise TimeoutError("Test browser CDP did not start")
         time.sleep(0.1)
-    result = subprocess.run([str(directory / "edutools-ui-checks.exe"), str(cdp_port), str(directory), f"http://127.0.0.1:{server.server_port}/task"], cwd=directory, timeout=120)
+    result = subprocess.run([str(directory / "edutools-ui-checks.exe"), str(cdp_port), str(directory), f"http://127.0.0.1:{server.server_port}/task"], cwd=directory, timeout=300)
     if result.returncode:
         raise SystemExit(result.returncode)
     assert all(request["model"] == "test-model" for request in server.requests)

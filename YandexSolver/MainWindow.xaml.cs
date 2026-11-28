@@ -46,6 +46,9 @@ namespace YandexSolver
         private ReleaseClient _latestRelease;
         private int _requestId;
         private bool _hasSummary;
+        private bool _isReading;
+        private bool _isClosing;
+        private bool _closeReady;
 
         public MainWindow()
         {
@@ -255,6 +258,31 @@ namespace YandexSolver
         private void Close_Click(object sender, RoutedEventArgs e)
         {
             Close();
+        }
+
+        protected override async void OnClosing(System.ComponentModel.CancelEventArgs e)
+        {
+            base.OnClosing(e);
+            if (_closeReady || e.Cancel) return;
+            e.Cancel = true;
+            if (_isClosing) return;
+            _isClosing = true;
+            if (_runCts != null) _runCts.Cancel();
+            SetRunningState(false);
+            await Task.Yield();
+            try
+            {
+                using (var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
+                    await _cdp.Highlights.HideAsync(cleanup.Token);
+            }
+            catch (OperationCanceledException) { AppendLog("Время очистки подсветки истекло."); }
+            catch (InvalidOperationException exc) { AppendLog("Не удалось убрать подсветку: " + exc.Message); }
+            catch (System.Net.WebSockets.WebSocketException exc) { AppendLog("Браузер недоступен при очистке подсветки: " + exc.Message); }
+            finally
+            {
+                _closeReady = true;
+                Close();
+            }
         }
 
         protected override void OnClosed(EventArgs e)
@@ -541,7 +569,9 @@ namespace YandexSolver
 
         private async void ConnectCdp_Click(object sender, RoutedEventArgs e)
         {
-            ConnectButton.IsEnabled = false;
+            if (_runCts != null || _isReading || _isClosing) return;
+            _isReading = true;
+            SetRunningState(false);
             SetStatus("Подключаюсь к CDP...", LoadingDot);
             try
             {
@@ -553,18 +583,73 @@ namespace YandexSolver
             }
             finally
             {
-                ConnectButton.IsEnabled = true;
+                _isReading = false;
+                SetRunningState(false);
             }
         }
 
         private async void RefreshTask_Click(object sender, RoutedEventArgs e)
         {
+            if (_runCts != null || _isReading || _isClosing) return;
             if (!_cdp.IsConnected)
             {
                 SetStatus("Сначала подключитесь к браузеру.", ErrorDot);
                 return;
             }
-            await RefreshPreviewInternalAsync();
+            _isReading = true;
+            SetRunningState(false);
+            try { await RefreshPreviewInternalAsync(); }
+            finally
+            {
+                _isReading = false;
+                SetRunningState(false);
+            }
+        }
+
+        private async void Highlights_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_suppressUiEvents || _isReading || _isClosing || _runCts != null) return;
+            _isReading = true;
+            SetRunningState(false);
+            try
+            {
+                if (HighlightsCheck.IsChecked == true)
+                {
+                    if (!await EnsureConnectedAsync())
+                    {
+                        HighlightsCheck.IsChecked = false;
+                        return;
+                    }
+                    var automation = new LessonAutomation(_cdp);
+                    PageTaskState state = await ReadTaskStateAsync(automation, CancellationToken.None);
+                    UpdateTaskPreview(state);
+                    SetStatus(_cdp.Highlights.IsVisible ? "Распознанные элементы подсвечены на странице." : "Элементы для подсветки не найдены.", NeutralDot);
+                }
+                else
+                {
+                    await _cdp.Highlights.HideAsync(CancellationToken.None);
+                    SetStatus("Подсветка выключена.", NeutralDot);
+                }
+            }
+            catch (Exception exc)
+            {
+                HighlightsCheck.IsChecked = false;
+                SetStatus("Ошибка подсветки: " + exc.Message, ErrorDot);
+                AppendLog("Ошибка подсветки: " + exc.Message);
+            }
+            finally
+            {
+                _isReading = false;
+                SetRunningState(false);
+            }
+        }
+
+        private async Task<PageTaskState> ReadTaskStateAsync(LessonAutomation automation, CancellationToken ct)
+        {
+            PageTaskState state = await automation.ExtractStateAsync(ct, false);
+            if (!_isClosing && HighlightsCheck.IsChecked == true)
+                await _cdp.Highlights.ShowAsync(state, ct);
+            return state;
         }
 
         private async Task RefreshPreviewInternalAsync()
@@ -572,7 +657,7 @@ namespace YandexSolver
             try
             {
                 var automation = new LessonAutomation(_cdp);
-                PageTaskState state = await automation.ExtractStateAsync(CancellationToken.None, false);
+                PageTaskState state = await ReadTaskStateAsync(automation, CancellationToken.None);
                 UpdateTaskPreview(state);
             }
             catch (Exception exc)
@@ -586,10 +671,14 @@ namespace YandexSolver
             string preview = string.IsNullOrEmpty(state.QuestionText)
                 ? "(текст задания не найден)"
                 : state.QuestionText;
+            string elements = state.IsImageChoice ? "Областей для выбора на картинке: " + state.Controls.Count : state.DragItems.Count > 0
+                ? (state.IsReorderList ? "Карточек для упорядочивания: " + state.DragItems.Count :
+                    "Карточек для перетаскивания: " + state.DragItems.Count + " · Мест: " + state.DropTargets.Count)
+                : "Элементов ввода: " + state.Controls.Count;
             TaskPreviewBox.Text = string.Format(
-                "{4}\r\n\r\nЭлементов ввода: {1} · Ответить: {2} · Дальше: {3}\r\n{0}",
+                "{4}\r\n\r\n{1} · Ответить: {2} · Дальше: {3}\r\n{0}",
                 state.Url,
-                state.Controls.Count,
+                elements,
                 state.HasSubmit ? "да" : "нет",
                 state.HasNext ? "да" : "нет",
                 preview);
@@ -714,7 +803,7 @@ namespace YandexSolver
         private async Task<PageTaskState> ValidatePlanAsync(LessonAutomation automation, string fingerprint, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            PageTaskState current = await automation.ExtractStateAsync(ct, false);
+            PageTaskState current = await ReadTaskStateAsync(automation, ct);
             if (ActionPlan.GetFingerprint(current) != fingerprint)
                 throw new InvalidOperationException("Страница или ответы изменились после предпросмотра. Запустите решение заново.");
             return current;
@@ -732,7 +821,7 @@ namespace YandexSolver
         {
             string title = await automation.FindButtonAsync(titles, ct);
             if (string.IsNullOrEmpty(title)) return false;
-            PageTaskState state = await automation.ExtractStateAsync(ct, false);
+            PageTaskState state = await ReadTaskStateAsync(automation, ct);
             await ApproveAsync("Нажать кнопку «" + title + "». Другие действия не запланированы.", ct);
             await ValidatePlanAsync(automation, ActionPlan.GetFingerprint(state), ct);
             if (!await automation.ClickButtonAsync(new[] { title }, ct))
@@ -742,7 +831,7 @@ namespace YandexSolver
 
         private async void Explain_Click(object sender, RoutedEventArgs e)
         {
-            if (_runCts != null || !await EnsureConnectedAsync()) return;
+            if (_runCts != null || _isReading || _isClosing || !await EnsureConnectedAsync()) return;
             ReadSettingsFromUi();
             _runCts = new CancellationTokenSource();
             CancellationToken ct = _runCts.Token;
@@ -750,7 +839,7 @@ namespace YandexSolver
             try
             {
                 var automation = new LessonAutomation(_cdp);
-                PageTaskState state = await automation.ExtractStateAsync(ct, false);
+                PageTaskState state = await ReadTaskStateAsync(automation, ct);
                 UpdateTaskPreview(state);
                 int requestId = BeginModelRequest("Условие прочитано без изменения страницы. Запрашиваю учебное объяснение.");
                 string answer = await automation.GenerateAnswerAsync(state, _settings, string.Empty, ct,
@@ -777,7 +866,7 @@ namespace YandexSolver
 
         private async Task RunSolverAsync(bool loopMode)
         {
-            if (_runCts != null) return;
+            if (_runCts != null || _isReading || _isClosing) return;
             if (!await EnsureConnectedAsync())
             {
                 return;
@@ -802,7 +891,7 @@ namespace YandexSolver
                         AppendLog("Нажата кнопка перехода/повтора.");
                         await Task.Delay(450, _runCts.Token);
                     }
-                    PageTaskState state = await automation.ExtractStateAsync(_runCts.Token, false);
+                    PageTaskState state = await ReadTaskStateAsync(automation, _runCts.Token);
                     UpdateTaskPreview(state);
                     AppendLog(string.Format("[Шаг {0}] Элементов: {1} | Ответить: {2}", step, state.Controls.Count, state.HasSubmit));
 
@@ -895,7 +984,7 @@ namespace YandexSolver
                         }
                         await ClickPlannedButtonAsync(automation, new[] { "ответить", "проверить" }, _runCts.Token);
                         await Task.Delay(1600, _runCts.Token);
-                        after = await automation.ExtractStateAsync(_runCts.Token, false);
+                        after = await ReadTaskStateAsync(automation, _runCts.Token);
                     }
 
                     if (after.IsErrorBanner || after.HasRetry)
@@ -968,24 +1057,27 @@ namespace YandexSolver
             for (int i = 0; i < 8; i++)
             {
                 await Task.Delay(450, ct);
-                latest = await automation.ExtractStateAsync(ct, false);
+                latest = await ReadTaskStateAsync(automation, ct);
                 if (latest.HasNext || latest.HasFinish || latest.IsErrorBanner || latest.IsCorrectBanner)
                 {
                     break;
                 }
             }
-            return latest ?? await automation.ExtractStateAsync(ct, false);
+            return latest ?? await ReadTaskStateAsync(automation, ct);
         }
 
         private void SetRunningState(bool running)
         {
-            SolveStepButton.IsEnabled = !running;
-            AutoRunButton.IsEnabled = !running;
+            bool idle = !running && !_isReading && !_isClosing;
+            SolveStepButton.IsEnabled = idle;
+            AutoRunButton.IsEnabled = idle;
             StopButton.IsEnabled = running;
-            ExplainButton.IsEnabled = !running;
-            TestApiButton.IsEnabled = !running;
-            ConfirmActionsCheck.IsEnabled = !running;
-            ConnectButton.IsEnabled = !running;
+            ExplainButton.IsEnabled = idle;
+            TestApiButton.IsEnabled = idle;
+            ConfirmActionsCheck.IsEnabled = idle;
+            ConnectButton.IsEnabled = idle;
+            RefreshTaskButton.IsEnabled = idle;
+            HighlightsCheck.IsEnabled = idle;
         }
 
         private void SetStatus(string text, Brush dot)

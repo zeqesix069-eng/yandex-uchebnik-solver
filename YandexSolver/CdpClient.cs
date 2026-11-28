@@ -13,8 +13,16 @@ namespace YandexSolver
     public sealed class CdpClient : IDisposable
     {
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+        private readonly SemaphoreSlim _commandGate = new SemaphoreSlim(1, 1);
         private ClientWebSocket _socket;
         private int _nextId;
+
+        public PageHighlights Highlights { get; private set; }
+
+        public CdpClient()
+        {
+            Highlights = new PageHighlights(this);
+        }
 
         public bool IsConnected
         {
@@ -81,6 +89,7 @@ namespace YandexSolver
 
         public void Disconnect()
         {
+            Highlights.Reset();
             if (_socket != null)
             {
                 try
@@ -199,12 +208,7 @@ namespace YandexSolver
                 { "format", "jpeg" },
                 { "quality", 75 }
             };
-            Dictionary<string, object> res = await SendCommandAsync("Page.captureScreenshot", p, ct).ConfigureAwait(false);
-            if (res != null && res.ContainsKey("data") && res["data"] != null)
-            {
-                return Convert.ToString(res["data"]);
-            }
-            return string.Empty;
+            return await Highlights.CaptureAsync(p, ct).ConfigureAwait(false);
         }
 
         public async Task<string> CaptureClipBase64Async(double x, double y, double width, double height, CancellationToken ct)
@@ -222,12 +226,137 @@ namespace YandexSolver
                     }
                 }
             };
-            Dictionary<string, object> res = await SendCommandAsync("Page.captureScreenshot", p, ct).ConfigureAwait(false);
-            if (res != null && res.ContainsKey("data") && res["data"] != null)
+            return await Highlights.CaptureAsync(p, ct).ConfigureAwait(false);
+        }
+
+        public async Task<string> CaptureElementScreenshotBase64Async(string expression, int? contextId, CancellationToken ct)
+        {
+            object canvas = await EvaluateAsync(@"(function(image) {
+                if (!image || !image.complete || !image.naturalWidth) return '';
+                try {
+                    var canvas = document.createElement('canvas');
+                    canvas.width = image.naturalWidth;
+                    canvas.height = image.naturalHeight;
+                    var drawing = canvas.getContext('2d');
+                    drawing.fillStyle = '#ffffff';
+                    drawing.fillRect(0, 0, canvas.width, canvas.height);
+                    drawing.drawImage(image, 0, 0);
+                    return canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
+                } catch (e) { return ''; }
+            })(" + expression + ")", contextId, ct).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(Convert.ToString(canvas))) return Convert.ToString(canvas);
+            string group = "edutools-capture-" + Guid.NewGuid().ToString("N");
+            Task<string> capture = CaptureElementCoreAsync(expression, contextId, group, ct);
+            await Task.WhenAny(capture).ConfigureAwait(false);
+            if (IsConnected)
             {
-                return Convert.ToString(res["data"]);
+                using (var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
+                    await SendCommandAsync("Runtime.releaseObjectGroup", new Dictionary<string, object> { { "objectGroup", group } }, cleanup.Token).ConfigureAwait(false);
             }
-            return string.Empty;
+            return await capture.ConfigureAwait(false);
+        }
+
+        private async Task<string> CaptureElementCoreAsync(string expression, int? contextId, string group, CancellationToken ct)
+        {
+            var parameters = new Dictionary<string, object>
+            {
+                { "expression", expression }, { "returnByValue", false }, { "objectGroup", group }
+            };
+            if (contextId.HasValue) parameters["contextId"] = contextId.Value;
+            Dictionary<string, object> evaluation = await SendCommandAsync("Runtime.evaluate", parameters, ct).ConfigureAwait(false);
+            if (evaluation.ContainsKey("exceptionDetails"))
+                throw new InvalidOperationException("Не удалось прочитать картинку: " + _json.Serialize(evaluation["exceptionDetails"]));
+            var image = evaluation["result"] as Dictionary<string, object>;
+            if (image == null || !image.ContainsKey("objectId")) return string.Empty;
+            Dictionary<string, object> layout = await SendCommandAsync("DOM.getBoxModel", new Dictionary<string, object> { { "objectId", image["objectId"] } }, ct).ConfigureAwait(false);
+            var model = layout["model"] as Dictionary<string, object>;
+            var quad = model["content"] as ArrayList;
+            Dictionary<string, object> metrics = await SendCommandAsync("Page.getLayoutMetrics", new Dictionary<string, object>(), ct).ConfigureAwait(false);
+            var viewport = metrics["cssLayoutViewport"] as Dictionary<string, object>;
+            double left = double.MaxValue, top = double.MaxValue, right = double.MinValue, bottom = double.MinValue;
+            for (int i = 0; i < 8; i += 2)
+            {
+                double x = Convert.ToDouble(quad[i]), y = Convert.ToDouble(quad[i + 1]);
+                left = Math.Min(left, x); right = Math.Max(right, x);
+                top = Math.Min(top, y); bottom = Math.Max(bottom, y);
+            }
+            return await Highlights.CaptureAsync(new Dictionary<string, object>
+            {
+                { "format", "jpeg" }, { "quality", 85 }, { "captureBeyondViewport", true },
+                { "clip", new Dictionary<string, object>
+                    {
+                        { "x", left + Convert.ToDouble(viewport["pageX"]) }, { "y", top + Convert.ToDouble(viewport["pageY"]) },
+                        { "width", right - left }, { "height", bottom - top }, { "scale", 1 }
+                    }
+                }
+            }, ct).ConfigureAwait(false);
+        }
+
+        public async Task ClickElementAsync(string expression, int? contextId, CancellationToken ct)
+        {
+            string group = "edutools-click-" + Guid.NewGuid().ToString("N");
+            Task click = ClickElementCoreAsync(expression, contextId, group, ct);
+            await Task.WhenAny(click).ConfigureAwait(false);
+            if (IsConnected)
+            {
+                using (var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
+                    await SendCommandAsync("Runtime.releaseObjectGroup", new Dictionary<string, object> { { "objectGroup", group } }, cleanup.Token).ConfigureAwait(false);
+            }
+            await click.ConfigureAwait(false);
+        }
+
+        private async Task ClickElementCoreAsync(string expression, int? contextId, string group, CancellationToken ct)
+        {
+            var parameters = new Dictionary<string, object>
+            {
+                { "expression", expression }, { "returnByValue", false }, { "awaitPromise", true }, { "objectGroup", group }
+            };
+            if (contextId.HasValue) parameters["contextId"] = contextId.Value;
+            Dictionary<string, object> evaluation = await SendCommandAsync("Runtime.evaluate", parameters, ct).ConfigureAwait(false);
+            if (evaluation.ContainsKey("exceptionDetails"))
+                throw new InvalidOperationException("Не удалось найти область для клика: " + _json.Serialize(evaluation["exceptionDetails"]));
+            var element = evaluation["result"] as Dictionary<string, object>;
+            if (element == null || !element.ContainsKey("objectId"))
+                throw new InvalidOperationException("Область для клика больше не найдена на странице.");
+            string objectId = Convert.ToString(element["objectId"]);
+            var node = new Dictionary<string, object> { { "objectId", objectId } };
+            await SendCommandAsync("DOM.scrollIntoViewIfNeeded", node, ct).ConfigureAwait(false);
+            Dictionary<string, object> layout = await SendCommandAsync("DOM.getContentQuads", node, ct).ConfigureAwait(false);
+            var quads = layout["quads"] as ArrayList;
+            if (quads == null || quads.Count == 0)
+                throw new InvalidOperationException("У области нет доступного места для клика.");
+            var quad = quads[0] as ArrayList;
+            if (quad == null || quad.Count != 8)
+                throw new InvalidOperationException("Не удалось определить положение области.");
+            double x = 0, y = 0;
+            for (int i = 0; i < 8; i += 2)
+            {
+                x += Convert.ToDouble(quad[i]) / 4;
+                y += Convert.ToDouble(quad[i + 1]) / 4;
+            }
+            int clickX = (int)Math.Round(x), clickY = (int)Math.Round(y);
+            Dictionary<string, object> metrics = await SendCommandAsync("Page.getLayoutMetrics", new Dictionary<string, object>(), ct).ConfigureAwait(false);
+            var viewport = metrics["cssLayoutViewport"] as Dictionary<string, object>;
+            Dictionary<string, object> hit = await SendCommandAsync("DOM.getNodeForLocation", new Dictionary<string, object>
+            {
+                { "x", (int)Math.Round(x + Convert.ToDouble(viewport["pageX"])) },
+                { "y", (int)Math.Round(y + Convert.ToDouble(viewport["pageY"])) }
+            }, ct).ConfigureAwait(false);
+            var resolve = new Dictionary<string, object> { { "backendNodeId", hit["backendNodeId"] }, { "objectGroup", group } };
+            if (contextId.HasValue) resolve["executionContextId"] = contextId.Value;
+            Dictionary<string, object> resolved = await SendCommandAsync("DOM.resolveNode", resolve, ct).ConfigureAwait(false);
+            var hitObject = resolved["object"] as Dictionary<string, object>;
+            Dictionary<string, object> check = await SendCommandAsync("Runtime.callFunctionOn", new Dictionary<string, object>
+            {
+                { "objectId", objectId },
+                { "functionDeclaration", "function(node){return this.isConnected && (this===node || this.contains(node));}" },
+                { "arguments", new object[] { new Dictionary<string, object> { { "objectId", hitObject["objectId"] } } } },
+                { "returnByValue", true }
+            }, ct).ConfigureAwait(false);
+            var result = check["result"] as Dictionary<string, object>;
+            if (check.ContainsKey("exceptionDetails") || result == null || !result.ContainsKey("value") || !Convert.ToBoolean(result["value"]))
+                throw new InvalidOperationException("Область перекрыта другим элементом. Клик отменён.");
+            await ClickAtAsync(clickX, clickY, ct).ConfigureAwait(false);
         }
 
         public async Task ClickAtAsync(int x, int y, CancellationToken ct)
@@ -273,6 +402,19 @@ namespace YandexSolver
         }
 
         public async Task<Dictionary<string, object>> SendCommandAsync(string method, Dictionary<string, object> parameters, CancellationToken ct)
+        {
+            await _commandGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                return await ExchangeAsync(method, parameters, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _commandGate.Release();
+            }
+        }
+
+        private async Task<Dictionary<string, object>> ExchangeAsync(string method, Dictionary<string, object> parameters, CancellationToken ct)
         {
             if (!IsConnected)
             {

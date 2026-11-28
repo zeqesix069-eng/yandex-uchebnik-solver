@@ -20,7 +20,13 @@ namespace YandexSolver
                 state.Url, state.QuestionText, state.TargetContextId,
                 state.HasSubmit, state.HasNext, state.HasRetry, state.HasFinish,
                 state.IsCorrectBanner, state.IsErrorBanner, state.IsReorderList,
-                state.Controls, state.DragItems, state.DropTargets
+                state.IsDragImage, state.IsDragInProgress, state.DragImageSource,
+                state.IsImageChoice, state.ImageChoiceSource,
+                Controls = state.IsImageChoice ? state.Controls.ConvertAll(control => new TaskControl
+                {
+                    Index = control.Index, Kind = control.Kind, Value = control.Value, Checked = control.Checked
+                }) : state.Controls,
+                state.DragItems, state.DropTargets
             });
             using (var sha = SHA256.Create()) return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(text)));
         }
@@ -30,6 +36,7 @@ namespace YandexSolver
             var fields = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(answer);
             if (fields == null || !fields.ContainsKey("type")) throw InvalidAnswer();
             string type = Convert.ToString(fields["type"]);
+            if (state.IsImageChoice && type != "choice") throw InvalidAnswer();
             var text = new StringBuilder();
             text.AppendLine("Действия с текущим заданием:");
             if (type == "inputs")
@@ -55,18 +62,19 @@ namespace YandexSolver
                     int index = ReadIndex(value, state.Controls.Count);
                     if (state.Controls[index].Kind != "radio" && state.Controls[index].Kind != "checkbox") throw InvalidAnswer();
                     if (!selected.Add(index)) throw InvalidAnswer();
-                    text.AppendLine("Выбрать вариант " + (index + 1) + " «" + state.Controls[index].Label + "»");
+                    text.AppendLine(state.IsImageChoice ? "Отметить область " + (index + 1) + " на картинке." : "Выбрать вариант " + (index + 1) + " «" + state.Controls[index].Label + "»");
                 }
                 if (state.Controls.Exists(c => c.Kind == "radio") && selected.Count != 1) throw InvalidAnswer();
                 for (int i = 0; i < state.Controls.Count; i++)
                     if (state.Controls[i].Kind == "checkbox" && state.Controls[i].Checked && !selected.Contains(i))
-                        text.AppendLine("Снять отметку «" + state.Controls[i].Label + "»");
+                        text.AppendLine(state.IsImageChoice ? "Снять отметку с области " + (i + 1) + " на картинке." : "Снять отметку «" + state.Controls[i].Label + "»");
             }
             else if (type == "drag")
             {
                 ArrayList moves = ReadArray(fields, "moves");
                 if (moves.Count == 0) throw InvalidAnswer();
                 var moved = new HashSet<int>();
+                var occupied = new HashSet<int>();
                 foreach (object value in moves)
                 {
                     var move = value as Dictionary<string, object>;
@@ -74,6 +82,7 @@ namespace YandexSolver
                     int source = ReadIndex(move["itemIndex"], state.DragItems.Count);
                     int target = ReadIndex(move["targetIndex"], state.DropTargets.Count);
                     if (!moved.Add(source)) throw InvalidAnswer();
+                    if (state.IsDragImage && !occupied.Add(target)) throw InvalidAnswer();
                     text.AppendLine("Перенести «" + state.DragItems[source].Label + "» в «" + state.DropTargets[target].Label + "»");
                 }
             }

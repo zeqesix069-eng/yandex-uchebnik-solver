@@ -22,7 +22,13 @@ namespace YandexSolver
         public List<TaskControl> Controls { get; set; }
         public List<DragNode> DragItems { get; set; }
         public List<DragNode> DropTargets { get; set; }
+        public List<TaskMarker> Markers { get; set; }
         public bool IsReorderList { get; set; }
+        public bool IsDragImage { get; set; }
+        public bool IsDragInProgress { get; set; }
+        public string DragImageSource { get; set; }
+        public bool IsImageChoice { get; set; }
+        public string ImageChoiceSource { get; set; }
         public bool HasVisuals { get; set; }
         public string ScreenshotBase64 { get; set; }
 
@@ -31,13 +37,23 @@ namespace YandexSolver
             Controls = new List<TaskControl>();
             DragItems = new List<DragNode>();
             DropTargets = new List<DragNode>();
+            Markers = new List<TaskMarker>();
         }
+    }
+
+    public sealed class TaskMarker
+    {
+        public string Kind { get; set; }
+        public int Index { get; set; }
+        public string Selector { get; set; }
     }
 
     public sealed class DragNode
     {
         public int Index { get; set; }
         public string Label { get; set; }
+        public string Key { get; set; }
+        public int? TargetIndex { get; set; }
         public int X { get; set; }
         public int Y { get; set; }
     }
@@ -55,6 +71,148 @@ namespace YandexSolver
     {
         private readonly CdpClient _cdp;
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+
+        private const string MarkerScript = @"function marker(el, kind, index) {
+            var path = [];
+            for (var node = el; node && node.nodeType === 1; node = node.parentElement) {
+                var position = 1;
+                for (var sibling = node.previousElementSibling; sibling; sibling = sibling.previousElementSibling) position++;
+                path.unshift(node.tagName.toLowerCase() + ':nth-child(' + position + ')');
+            }
+            return { kind: kind, index: index, selector: path.join(' > ') };
+        }";
+
+        private const string DragImageScript = @"(function(includeImages) {" + MarkerScript + @"
+            function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
+            function visible(el, allowPoint) {
+                if (!el || !el.getClientRects().length) return false;
+                var r = el.getBoundingClientRect();
+                var st = window.getComputedStyle(el);
+                return (allowPoint || (r.width > 0 && r.height > 0)) && st.display !== 'none' && st.visibility !== 'hidden';
+            }
+            function toPng2x(img, sx, sy, sw, sh) {
+                if (!includeImages || !img || !img.complete || !img.naturalWidth || sw <= 0 || sh <= 0) return '';
+                try {
+                    var c = document.createElement('canvas');
+                    c.width = Math.max(20, Math.round(sw * 2));
+                    c.height = Math.max(20, Math.round(sh * 2));
+                    var ctx = c.getContext('2d');
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, c.width, c.height);
+                    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);
+                    return c.toDataURL('image/png');
+                } catch (e) { return ''; }
+            }
+            var root = document.querySelector('.problem__block-list') || document.querySelector('main') || document.body;
+            var container = root.querySelector('.marker-dragimage');
+            if (!visible(container, false)) return JSON.stringify({ hasDragImage: false });
+            var bg = container.querySelector('img.marker-dragimage__background');
+            var bgRect = bg ? bg.getBoundingClientRect() : container.getBoundingClientRect();
+            var scaleX = bg && bgRect.width > 0 ? bg.naturalWidth / bgRect.width : 1;
+            var scaleY = bg && bgRect.height > 0 ? bg.naturalHeight / bgRect.height : 1;
+            function crop(x, y, w, h) {
+                var sx = Math.max(0, (x - bgRect.left) * scaleX);
+                var sy = Math.max(0, (y - bgRect.top) * scaleY);
+                var sw = Math.min(bg ? bg.naturalWidth - sx : 0, w * scaleX);
+                var sh = Math.min(bg ? bg.naturalHeight - sy : 0, h * scaleY);
+                return toPng2x(bg, sx, sy, sw, sh);
+            }
+            var targets = [];
+            var markers = [];
+            var fields = container.querySelectorAll('.marker-dragimage__field');
+            for (var j = 0; j < fields.length; j++) {
+                var f = fields[j];
+                if (!visible(f, true)) continue;
+                var fr = f.getBoundingClientRect();
+                var cx = Math.round(fr.left + fr.width / 2);
+                var cy = Math.round(fr.top + fr.height / 2);
+                targets.push({ index: targets.length, x: cx, y: cy, label: clean(f.getAttribute('aria-label') || f.innerText),
+                    key: f.getAttribute('style') || '', img: '', group: -1, row: 0 });
+                markers.push(marker(f, 'target', targets.length - 1));
+            }
+            var columns = [];
+            targets.slice().sort(function(a, b) { return a.x - b.x; }).forEach(function(t) {
+                var column = columns.length ? columns[columns.length - 1] : null;
+                if (!column || Math.abs(t.x - column[0].x) > 32) { column = []; columns.push(column); }
+                column.push(t);
+            });
+            var grouped = columns.length >= 2 && columns.every(function(c) { return c.length >= 2; });
+            var groups = [];
+            if (grouped) {
+                for (var g = 0; g < columns.length; g++) {
+                    var col = columns[g];
+                    col.sort(function(a, b) { return a.y - b.y; });
+                    var x = col.reduce(function(sum, t) { return sum + t.x; }, 0) / col.length;
+                    var gap = g + 1 < columns.length ? columns[g + 1][0].x - x : x - columns[g - 1][0].x;
+                    var width = Math.min(300, gap);
+                    groups.push({ index: g, img: crop(x - width / 2, col[0].y - 100, width, 85) });
+                    for (var row = 0; row < col.length; row++) { col[row].group = g; col[row].row = row; }
+                }
+            } else {
+                for (var t = 0; t < targets.length; t++) targets[t].img = crop(targets[t].x - 180, targets[t].y - 35, 300, 70);
+            }
+            var items = [];
+            var dragging = false;
+            var choices = container.querySelectorAll('.marker-dragimage__choice');
+            for (var i = 0; i < choices.length; i++) {
+                var choice = choices[i];
+                if (choice.closest('.marker-dragimage__source, .marker-dragimage__preview') ||
+                    choice.parentElement.closest('.marker-dragimage__choice') || !visible(choice, false)) continue;
+                var r = choice.getBoundingClientRect();
+                var im = choice.tagName.toLowerCase() === 'img' ? choice : choice.querySelector('img');
+                var text = clean(choice.innerText || choice.textContent);
+                var label = text || clean(choice.getAttribute('aria-label') || (im ? im.alt : ''));
+                var key = text ? 'text:' + text : 'image:' + (im ? im.getAttribute('src') : '');
+                var x = Math.round(r.left + r.width / 2);
+                var y = Math.round(r.top + r.height / 2);
+                var targetIndex = null;
+                if (choice.classList.contains('marker-dragimage__choice_in-answer')) {
+                    var nearest = 25;
+                    for (var k = 0; k < targets.length; k++) {
+                        var distance = Math.hypot(x - targets[k].x, y - targets[k].y);
+                        if (distance < nearest) { nearest = distance; targetIndex = targets[k].index; }
+                    }
+                }
+                dragging = dragging || choice.classList.contains('marker-dragimage__choice_dragging');
+                items.push({ index: items.length, key: key, label: label, x: x, y: y, targetIndex: targetIndex,
+                    img: label ? '' : toPng2x(im, 0, 0, im ? im.naturalWidth : 0, im ? im.naturalHeight : 0) });
+                markers.push(marker(choice, 'card', items.length - 1));
+            }
+            return JSON.stringify({ hasDragImage: true, dragging: dragging, items: items, targets: targets, groups: groups, markers: markers,
+                source: JSON.stringify([location.href, bg ? bg.getAttribute('src') : '', targets.map(function(t) { return t.key; })]) });
+        })";
+
+        private const string ImageChoiceScript = @"(function() {" + MarkerScript + @"
+            var root = document.querySelector('.problem__block-list') || document.querySelector('main') || document.body;
+            var controls = [], markers = [], sources = [];
+            function visible(el) {
+                if (!el || !el.getClientRects().length) return false;
+                var r = el.getBoundingClientRect(), style = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+            }
+            Array.from(root.querySelectorAll('.MarkerChooseImage')).forEach(function(container) {
+                if (!visible(container)) return;
+                var background = container.querySelector('.MarkerChooseImage-Background');
+                if (!background || !background.complete || !background.naturalWidth || !visible(background)) return;
+                var image = background.getBoundingClientRect();
+                var areas = [];
+                Array.from(container.querySelectorAll('.MarkerChooseImage-HitArea')).forEach(function(area) {
+                    var input = area.querySelector('input[type=checkbox]');
+                    if (!input || !visible(area)) return;
+                    var r = area.getBoundingClientRect();
+                    var box = [Math.round((r.left - image.left) / image.width * 1000) / 10, Math.round((r.top - image.top) / image.height * 1000) / 10,
+                        Math.round(r.width / image.width * 1000) / 10, Math.round(r.height / image.height * 1000) / 10];
+                    var index = controls.length;
+                    controls.push({ index: index, kind: 'checkbox', label: 'Область ' + (index + 1) + ' (x=' + box[0] + '%, y=' + box[1] + '%, ширина=' + box[2] + '%, высота=' + box[3] + '%)', value: input.value, checked: input.checked === true });
+                    markers.push(marker(area, 'region', index));
+                    var geometry = ['left', 'top', 'right', 'bottom', 'width', 'height', 'transform'].map(function(name) { return area.style.getPropertyValue(name); });
+                    areas.push([input.value, geometry, input.disabled, input.readOnly,
+                        area.classList.contains('HitArea_disabled'), area.classList.contains('HitArea_readOnly')]);
+                });
+                if (areas.length) sources.push([background.currentSrc || background.src, background.naturalWidth, background.naturalHeight, areas]);
+            });
+            return JSON.stringify({ source: JSON.stringify([location.href, sources]), controls: controls, markers: markers });
+        })()";
 
         public string LastLlmResponse { get; private set; }
 
@@ -123,7 +281,7 @@ namespace YandexSolver
         {
             if (expandSpoilers) await ExpandSpoilersAsync(ct).ConfigureAwait(false);
 
-            const string script = @"(function() {
+            const string script = @"(function() {" + MarkerScript + @"
                 function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
                 function isVisible(el) {
                     if (!el) return false;
@@ -134,6 +292,8 @@ namespace YandexSolver
                 }
                 var main = document.querySelector('main') || document.body;
                 var blocks = document.querySelector('.problem__block-list') || main;
+                var hasDragImage = isVisible(blocks.querySelector('.marker-dragimage'));
+                var hasImageChoice = Array.from(blocks.querySelectorAll('.MarkerChooseImage')).some(isVisible);
                 var qText = clean(blocks ? blocks.innerText : '');
                 var bodyText = clean(document.body ? document.body.innerText : '');
 
@@ -150,6 +310,7 @@ namespace YandexSolver
                 }
 
                 var controls = [];
+                var markers = [];
                 var cmEls = document.querySelectorAll('.CodeMirror');
                 for (var c = 0; c < cmEls.length; c++) {
                     var cmNode = cmEls[c];
@@ -161,6 +322,7 @@ namespace YandexSolver
                         value: cmNode.CodeMirror.getValue() || '',
                         checked: false
                     });
+                    markers.push(marker(cmNode, 'control', controls.length - 1));
                 }
 
                 var pickedEls = [];
@@ -208,6 +370,7 @@ namespace YandexSolver
                         value: clean(selSpan ? selSpan.innerText : '') || '?',
                         checked: false
                     });
+                    markers.push(marker(sb, 'control', controls.length - 1));
                 }
 
                 var taskRoot = document.querySelector('.problem__block-list') || document.querySelector('main') || document.body;
@@ -215,7 +378,7 @@ namespace YandexSolver
                 var hasNamedDrops = taskRoot.querySelectorAll('[aria-label=""Выберите вариант""]').length >= 2;
                 for (var j = 0; j < rawEls.length; j++) {
                     var el = rawEls[j];
-                    if (el.closest('.CodeMirror, [role=""listbox""], [role=""menu""], [role=""option""], header, nav, footer, .A11yHidden')) continue;
+                    if (el.closest('.CodeMirror, .marker-dragimage, .MarkerChooseImage, [role=""listbox""], [role=""menu""], [role=""option""], header, nav, footer, .A11yHidden')) continue;
                     if (!isVisible(el)) continue;
                     if (isDup(el)) continue;
                     var tag = el.tagName.toLowerCase();
@@ -266,9 +429,10 @@ namespace YandexSolver
                         value: el.value || clean(el.innerText) || '',
                         checked: !!(el.checked || el.getAttribute('aria-checked') === 'true')
                     });
+                    markers.push(marker(closestLbl || el, 'control', controls.length - 1));
                 }
 
-                if (controls.length === 0) {
+                if (controls.length === 0 && !hasDragImage && !hasImageChoice) {
                     var dropRoot = document.querySelector('.problem__block-list') || document.querySelector('main') || document.body;
                     var cand = dropRoot.querySelectorAll('button, [role=""button""], [tabindex], div, span');
                     var ignoreBtns = ['ответить', 'проверить', 'дальше', 'далее', 'продолжить', 'завершить', 'ещё раз', 'еще раз', 'сбросить', 'закрыть', 'подсказка', 'продолжение', 'закрыть подсказку'];
@@ -302,6 +466,7 @@ namespace YandexSolver
                             value: ctxt,
                             checked: false
                         });
+                        markers.push(marker(cel, 'control', controls.length - 1));
                     }
                 }
 
@@ -323,9 +488,12 @@ namespace YandexSolver
                     hasFinish: hasFinish,
                     hasRetry: hasRetry,
                     hasVisuals: hasVisuals,
+                    isDragImage: hasDragImage,
+                    isImageChoice: hasImageChoice,
                     isCorrectBanner: isCorr,
                     isErrorBanner: isErr,
                     controls: controls,
+                    markers: markers,
                     dragItems: [],
                     dropTargets: []
                 });
@@ -344,28 +512,16 @@ namespace YandexSolver
                 HasFinish = GetBool(dict, "hasFinish"),
                 HasRetry = GetBool(dict, "hasRetry"),
                 HasVisuals = GetBool(dict, "hasVisuals"),
+                IsDragImage = GetBool(dict, "isDragImage"),
+                IsImageChoice = GetBool(dict, "isImageChoice"),
                 IsCorrectBanner = GetBool(dict, "isCorrectBanner"),
                 IsErrorBanner = GetBool(dict, "isErrorBanner")
             };
+            state.Markers = ReadMarkers(dict);
 
-            if (dict != null && dict.ContainsKey("controls") && dict["controls"] is ArrayList)
-            {
-                foreach (object item in (ArrayList)dict["controls"])
-                {
-                    var c = item as Dictionary<string, object>;
-                    if (c == null) continue;
-                    state.Controls.Add(new TaskControl
-                    {
-                        Index = Convert.ToInt32(c["index"]),
-                        Kind = GetString(c, "kind"),
-                        Label = GetString(c, "label"),
-                        Value = GetString(c, "value"),
-                        Checked = GetBool(c, "checked")
-                    });
-                }
-            }
+            state.Controls = ReadControls(dict);
 
-            if (state.Controls.Count == 0)
+            if (state.Controls.Count == 0 && !state.IsDragImage && !state.IsImageChoice)
             {
                 List<int> childContexts = await _cdp.GetChildFrameContextIdsAsync(ct).ConfigureAwait(false);
                 foreach (int ctxId in childContexts)
@@ -378,21 +534,18 @@ namespace YandexSolver
                         if (frameDict != null && frameDict.ContainsKey("controls") && frameDict["controls"] is ArrayList)
                         {
                             var frameControls = (ArrayList)frameDict["controls"];
-                            if (frameControls.Count > 0)
+                            if (frameControls.Count > 0 || GetBool(frameDict, "isDragImage") || GetBool(frameDict, "isImageChoice"))
                             {
                                 state.TargetContextId = ctxId;
-                                foreach (object item in frameControls)
+                                state.IsDragImage = GetBool(frameDict, "isDragImage");
+                                state.IsImageChoice = GetBool(frameDict, "isImageChoice");
+                                state.Markers = ReadMarkers(frameDict);
+                                state.Controls = ReadControls(frameDict);
+                                if (state.IsImageChoice)
                                 {
-                                    var c = item as Dictionary<string, object>;
-                                    if (c == null) continue;
-                                    state.Controls.Add(new TaskControl
-                                    {
-                                        Index = Convert.ToInt32(c["index"]),
-                                        Kind = GetString(c, "kind"),
-                                        Label = GetString(c, "label"),
-                                        Value = GetString(c, "value"),
-                                        Checked = GetBool(c, "checked")
-                                    });
+                                    state.HasSubmit = state.HasSubmit || GetBool(frameDict, "hasSubmit");
+                                    state.HasVisuals = true;
+                                    state.QuestionText = GetString(frameDict, "questionText");
                                 }
                                 break;
                             }
@@ -404,163 +557,28 @@ namespace YandexSolver
                 }
             }
 
-            if (state.Controls.Count > 0)
+            if (state.IsImageChoice)
             {
-                const string hitAreaScript = @"(function() {
-                    var areas = document.querySelectorAll('.MarkerChooseImage .MarkerChooseImage-HitArea');
-                    if (!areas || areas.length === 0) return '';
-                    var list = [];
-                    for (var i = 0; i < areas.length; i++) {
-                        var r = areas[i].getBoundingClientRect();
-                        if (r.width <= 0 || r.height <= 0) continue;
-                        list.push({
-                            index: list.length,
-                            x: r.left + window.scrollX,
-                            y: r.top + window.scrollY,
-                            w: r.width,
-                            h: r.height
-                        });
-                    }
-                    return list.length > 0 ? JSON.stringify(list) : '';
-                })()";
-                try
-                {
-                    object haRaw = await _cdp.EvaluateAsync(hitAreaScript, state.TargetContextId, ct).ConfigureAwait(false);
-                    string haJson = Convert.ToString(haRaw);
-                    if (!string.IsNullOrEmpty(haJson))
-                    {
-                        var arr = _json.Deserialize<ArrayList>(haJson);
-                        if (arr != null && arr.Count == state.Controls.Count)
-                        {
-                            for (int i = 0; i < arr.Count; i++)
-                            {
-                                var d = arr[i] as Dictionary<string, object>;
-                                if (d == null) continue;
-                                double x = Convert.ToDouble(d["x"]);
-                                double y = Convert.ToDouble(d["y"]);
-                                double w = Convert.ToDouble(d["w"]);
-                                double h = Convert.ToDouble(d["h"]);
-                                string png = await _cdp.CaptureClipBase64Async(x, y, w, h, ct).ConfigureAwait(false);
-                                string ocr = await OcrHelper.RecognizePngBase64Async(png).ConfigureAwait(false);
-                                if (!string.IsNullOrEmpty(ocr))
-                                {
-                                    state.Controls[i].Label = ocr;
-                                }
-                            }
-                        }
-                    }
-                }
-                catch
-                {
-                }
+                PageTaskState imageChoice = await ReadImageChoiceAsync(state.TargetContextId, ct).ConfigureAwait(false);
+                state.Controls = imageChoice.Controls;
+                state.Markers = imageChoice.Markers;
+                state.ImageChoiceSource = imageChoice.ImageChoiceSource;
+                state.HasVisuals = true;
             }
 
-            if (state.Controls.Count == 0 && state.HasSubmit)
+            if (state.IsDragImage && state.HasSubmit)
             {
-                const string dragImageScript = @"(function() {
-                    function toPng2x(img, sx, sy, sw, sh) {
-                        var c = document.createElement('canvas');
-                        c.width = Math.max(20, Math.round(sw * 2));
-                        c.height = Math.max(20, Math.round(sh * 2));
-                        var ctx = c.getContext('2d');
-                        ctx.fillStyle = '#ffffff';
-                        ctx.fillRect(0, 0, c.width, c.height);
-                        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);
-                        return c.toDataURL('image/png');
-                    }
-                    var container = document.querySelector('.marker-dragimage');
-                    if (!container) return JSON.stringify({ hasDragImage: false });
-
-                    var choices = container.querySelectorAll('img.marker-dragimage__choice');
-                    var fields = container.querySelectorAll('.marker-dragimage__field');
-                    var bg = container.querySelector('img.marker-dragimage__background');
-
-                    var items = [];
-                    for (var i = 0; i < choices.length; i++) {
-                        var im = choices[i];
-                        var r = im.getBoundingClientRect();
-                        if (r.width <= 0 || r.height <= 0) continue;
-                        var b64 = '';
-                        try { b64 = toPng2x(im, 0, 0, im.naturalWidth || r.width, im.naturalHeight || r.height); } catch (e) {}
-                        items.push({ index: items.length, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), img: b64 });
-                    }
-
-                    var targets = [];
-                    var bgRect = bg ? bg.getBoundingClientRect() : null;
-                    var scaleX = (bg && bgRect && bgRect.width > 0) ? (bg.naturalWidth / bgRect.width) : 1;
-                    var scaleY = (bg && bgRect && bgRect.height > 0) ? (bg.naturalHeight / bgRect.height) : 1;
-
-                    for (var j = 0; j < fields.length; j++) {
-                        var f = fields[j];
-                        var fr = f.getBoundingClientRect();
-                        var cx = Math.round(fr.left + fr.width / 2);
-                        var cy = Math.round(fr.top + fr.height / 2);
-                        var cropB64 = '';
-                        if (bg && bgRect && bgRect.width > 0) {
-                            try {
-                                var relX = (cx - bgRect.left) * scaleX;
-                                var relY = (cy - bgRect.top) * scaleY;
-                                var sx = Math.max(0, relX - 180 * scaleX);
-                                var sy = Math.max(0, relY - 35 * scaleY);
-                                var sw = Math.min((bg.naturalWidth || bgRect.width) - sx, 300 * scaleX);
-                                var sh = Math.min((bg.naturalHeight || bgRect.height) - sy, 70 * scaleY);
-                                if (sw > 10 && sh > 10) cropB64 = toPng2x(bg, sx, sy, sw, sh);
-                            } catch (e) {}
-                        }
-                        targets.push({ index: targets.length, x: cx, y: cy, img: cropB64 });
-                    }
-
-                    return JSON.stringify({ hasDragImage: true, items: items, targets: targets });
-                })()";
-
-                try
-                {
-                    object diRaw = await _cdp.EvaluateAsync(dragImageScript, ct).ConfigureAwait(false);
-                    var diDict = _json.Deserialize<Dictionary<string, object>>(Convert.ToString(diRaw));
-                    if (diDict != null && GetBool(diDict, "hasDragImage"))
-                    {
-                        if (diDict.ContainsKey("items") && diDict["items"] is ArrayList)
-                        {
-                            foreach (object obj in (ArrayList)diDict["items"])
-                            {
-                                var d = obj as Dictionary<string, object>;
-                                if (d == null) continue;
-                                string ocr = await OcrHelper.RecognizePngBase64Async(GetString(d, "img")).ConfigureAwait(false);
-                                state.DragItems.Add(new DragNode
-                                {
-                                    Index = Convert.ToInt32(d["index"]),
-                                    Label = string.IsNullOrEmpty(ocr) ? ("item_" + d["index"]) : ocr,
-                                    X = Convert.ToInt32(d["x"]),
-                                    Y = Convert.ToInt32(d["y"])
-                                });
-                            }
-                        }
-                        if (diDict.ContainsKey("targets") && diDict["targets"] is ArrayList)
-                        {
-                            foreach (object obj in (ArrayList)diDict["targets"])
-                            {
-                                var d = obj as Dictionary<string, object>;
-                                if (d == null) continue;
-                                string ocr = await OcrHelper.RecognizePngBase64Async(GetString(d, "img")).ConfigureAwait(false);
-                                state.DropTargets.Add(new DragNode
-                                {
-                                    Index = Convert.ToInt32(d["index"]),
-                                    Label = string.IsNullOrEmpty(ocr) ? ("slot_" + d["index"]) : ("slot_" + d["index"] + " (" + ocr + ")"),
-                                    X = Convert.ToInt32(d["x"]),
-                                    Y = Convert.ToInt32(d["y"])
-                                });
-                            }
-                        }
-                    }
-                }
-                catch
-                {
-                }
+                PageTaskState dragImage = await ReadDragImageAsync(state.TargetContextId, true, ct).ConfigureAwait(false);
+                state.DragItems = dragImage.DragItems;
+                state.DropTargets = dragImage.DropTargets;
+                state.DragImageSource = dragImage.DragImageSource;
+                state.IsDragInProgress = dragImage.IsDragInProgress;
+                state.Markers.AddRange(dragImage.Markers);
             }
 
-            if (state.Controls.Count == 0 && state.HasSubmit && state.DragItems.Count == 0)
+            if (state.Controls.Count == 0 && state.HasSubmit && state.DragItems.Count == 0 && !state.IsImageChoice)
             {
-                const string dragScript = @"(function() {
+                const string dragScript = @"(function() {" + MarkerScript + @"
                     function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
                     function isVisible(el) {
                         if (!el) return false;
@@ -570,6 +588,7 @@ namespace YandexSolver
                     var root = document.querySelector('.problem__block-list') || document.querySelector('main') || document.body;
                     var dragItems = [];
                     var dropTargets = [];
+                    var markers = [];
                     var all = root.querySelectorAll('div, span, li');
                     for (var i = 0; i < all.length; i++) {
                         var el = all[i];
@@ -579,19 +598,22 @@ namespace YandexSolver
                         var txt = clean(el.innerText);
                         if ((el.getAttribute('draggable') === 'true' || st.cursor === 'grab' || st.cursor === '-webkit-grab') && txt && txt.length <= 120 && r.width < 450 && r.height < 120) {
                             dragItems.push({ index: dragItems.length, label: txt, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
+                            markers.push(marker(el, 'card', dragItems.length - 1));
                         } else if ((el.getAttribute('data-droppable') || (el.className && String(el.className).toLowerCase().indexOf('drop') >= 0) || (el.className && String(el.className).toLowerCase().indexOf('bucket') >= 0) || (el.className && String(el.className).toLowerCase().indexOf('column') >= 0)) && r.height >= 40 && r.width >= 60) {
                             dropTargets.push({ index: dropTargets.length, label: txt.slice(0, 80) || ('slot_' + dropTargets.length), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
+                            markers.push(marker(el, 'target', dropTargets.length - 1));
                         }
                     }
-                    return JSON.stringify({ dragItems: dragItems, dropTargets: dropTargets });
+                    return JSON.stringify({ dragItems: dragItems, dropTargets: dropTargets, markers: markers });
                 })()";
 
                 try
                 {
-                    object dragRaw = await _cdp.EvaluateAsync(dragScript, ct).ConfigureAwait(false);
+                    object dragRaw = await _cdp.EvaluateAsync(dragScript, state.TargetContextId, ct).ConfigureAwait(false);
                     var dragDict = _json.Deserialize<Dictionary<string, object>>(Convert.ToString(dragRaw));
                     if (dragDict != null)
                     {
+                        state.Markers = ReadMarkers(dragDict);
                         if (dragDict.ContainsKey("dragItems") && dragDict["dragItems"] is ArrayList)
                         {
                             foreach (object item in (ArrayList)dragDict["dragItems"])
@@ -647,6 +669,7 @@ namespace YandexSolver
                         {
                             state.IsReorderList = true;
                             state.DropTargets.Clear();
+                            state.Markers.RemoveAll(m => m.Kind == "target");
                         }
                     }
                 }
@@ -658,7 +681,7 @@ namespace YandexSolver
             if (state.DragItems.Count == 0 && state.HasSubmit &&
                 (state.Controls.Count == 0 || (state.Controls.Count >= 4 && state.Controls.Count % 2 == 0 && !state.Controls.Exists(c => c.Kind == "checkbox" || c.Kind == "text" || c.Kind == "number" || c.Kind == "textarea" || c.Kind == "code" || c.Kind == "select"))))
             {
-                const string matchScript = @"(function() {
+                const string matchScript = @"(function() {" + MarkerScript + @"
                     function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
                     function isVisible(el) {
                         if (!el) return false;
@@ -691,7 +714,9 @@ namespace YandexSolver
                         if (left.length !== right.length || left.length < 2) return null;
                         left.sort(function(a, b) { return a.y - b.y; });
                         right.sort(function(a, b) { return a.y - b.y; });
-                        return { left: left, right: right };
+                        var markers = left.map(function(n, i) { n.marker.kind = 'card'; n.marker.index = i; return n.marker; })
+                            .concat(right.map(function(n, i) { n.marker.kind = 'target'; n.marker.index = i; return n.marker; }));
+                        return { left: left, right: right, markers: markers };
                     }
                     var root = document.querySelector('.problem__block-list') || document.querySelector('main') || document.body;
                     var pins = [];
@@ -707,7 +732,7 @@ namespace YandexSolver
                             if (isCircle || st.cursor === 'pointer' || st.cursor === 'grab') {
                                 var lbl = getCardText(el);
                                 if (lbl) {
-                                    pins.push({ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), label: lbl });
+                                    pins.push({ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), label: lbl, marker: marker(el, 'card', 0) });
                                 }
                             }
                         }
@@ -726,7 +751,7 @@ namespace YandexSolver
                             if (cst.cursor === 'pointer' || cst.cursor === 'grab' || cel.getAttribute('draggable') === 'true') {
                                 var ctxt = clean(cel.innerText);
                                 if (ctxt && ctxt.length <= 100) {
-                                    cards.push({ x: Math.round(cr.left + cr.width / 2), y: Math.round(cr.top + cr.height / 2), label: ctxt });
+                                    cards.push({ x: Math.round(cr.left + cr.width / 2), y: Math.round(cr.top + cr.height / 2), label: ctxt, marker: marker(cel, 'card', 0) });
                                 }
                             }
                         }
@@ -737,7 +762,7 @@ namespace YandexSolver
 
                 try
                 {
-                    object matchRaw = await _cdp.EvaluateAsync(matchScript, ct).ConfigureAwait(false);
+                    object matchRaw = await _cdp.EvaluateAsync(matchScript, state.TargetContextId, ct).ConfigureAwait(false);
                     string matchJson = Convert.ToString(matchRaw);
                     if (!string.IsNullOrEmpty(matchJson))
                     {
@@ -749,6 +774,7 @@ namespace YandexSolver
                             if (leftArr != null && rightArr != null && leftArr.Count == rightArr.Count && leftArr.Count >= 2)
                             {
                                 state.Controls.Clear();
+                                state.Markers = ReadMarkers(matchDict);
                                 state.IsReorderList = false;
                                 for (int i = 0; i < leftArr.Count; i++)
                                 {
@@ -783,7 +809,18 @@ namespace YandexSolver
             {
                 try
                 {
-                    state.ScreenshotBase64 = await _cdp.CaptureScreenshotBase64Async(ct).ConfigureAwait(false);
+                    if (state.IsImageChoice)
+                    {
+                        const string image = @"(function() {
+                            var images = Array.from(document.querySelectorAll('.MarkerChooseImage .MarkerChooseImage-Background')).filter(function(image) {
+                                return image.complete && image.naturalWidth && image.getClientRects().length && getComputedStyle(image).visibility !== 'hidden';
+                            });
+                            return images.length === 1 ? images[0] : null;
+                        })()";
+                        state.ScreenshotBase64 = await _cdp.CaptureElementScreenshotBase64Async(image, state.TargetContextId, ct).ConfigureAwait(false);
+                    }
+                    if (string.IsNullOrEmpty(state.ScreenshotBase64))
+                        state.ScreenshotBase64 = await _cdp.CaptureScreenshotBase64Async(ct).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -851,6 +888,8 @@ namespace YandexSolver
             }
 
             string ansType = GetString(answerDict, "type");
+            if (state.IsImageChoice)
+                return await ApplyImageChoiceAsync(state, (ArrayList)answerDict["indices"], ct).ConfigureAwait(false);
             if (ansType == "reorder" && answerDict.ContainsKey("order") && answerDict["order"] is ArrayList)
             {
                 var desiredOrder = new List<int>();
@@ -911,6 +950,8 @@ namespace YandexSolver
 
             if (ansType == "drag" && answerDict.ContainsKey("moves") && answerDict["moves"] is ArrayList)
             {
+                if (state.IsDragImage)
+                    return await ApplyDragImageAsync(state, (ArrayList)answerDict["moves"], ct).ConfigureAwait(false);
                 int moved = 0;
                 foreach (object mObj in (ArrayList)answerDict["moves"])
                 {
@@ -1399,6 +1440,206 @@ namespace YandexSolver
             return Convert.ToString(res) ?? string.Empty;
         }
 
+        private static List<TaskControl> ReadControls(Dictionary<string, object> data)
+        {
+            var controls = new List<TaskControl>();
+            if (data == null || !data.ContainsKey("controls") || !(data["controls"] is ArrayList)) return controls;
+            foreach (object item in (ArrayList)data["controls"])
+            {
+                var control = item as Dictionary<string, object>;
+                if (control == null) continue;
+                controls.Add(new TaskControl
+                {
+                    Index = Convert.ToInt32(control["index"]),
+                    Kind = GetString(control, "kind"),
+                    Label = GetString(control, "label"),
+                    Value = GetString(control, "value"),
+                    Checked = GetBool(control, "checked")
+                });
+            }
+            return controls;
+        }
+
+        private async Task<PageTaskState> ReadImageChoiceAsync(int? contextId, CancellationToken ct)
+        {
+            object raw = await _cdp.EvaluateAsync(ImageChoiceScript, contextId, ct).ConfigureAwait(false);
+            var data = _json.Deserialize<Dictionary<string, object>>(Convert.ToString(raw));
+            return new PageTaskState
+            {
+                IsImageChoice = true,
+                ImageChoiceSource = GetString(data, "source"),
+                Controls = ReadControls(data),
+                Markers = ReadMarkers(data),
+                TargetContextId = contextId
+            };
+        }
+
+        private async Task<string> ApplyImageChoiceAsync(PageTaskState state, ArrayList indices, CancellationToken ct)
+        {
+            var selected = new HashSet<int>();
+            foreach (object index in indices) selected.Add((int)index);
+            var expected = state.Controls.ConvertAll(control => control.Checked);
+            for (int i = 0; i < state.Controls.Count; i++)
+            {
+                PageTaskState live = await ReadImageChoiceAsync(state.TargetContextId, ct).ConfigureAwait(false);
+                if (live.ImageChoiceSource != state.ImageChoiceSource || live.Controls.Count != state.Controls.Count)
+                    throw new InvalidOperationException("Картинка или области изменились. Распознайте задание заново.");
+                for (int j = 0; j < expected.Count; j++)
+                    if (live.Controls[j].Checked != expected[j])
+                        throw new InvalidOperationException("Отметки на картинке изменились после предпросмотра. Выбор остановлен.");
+                bool chosen = selected.Contains(i);
+                if (chosen == expected[i]) continue;
+                string target = @"(function(selector, value, checked) {
+                    var live = JSON.parse(" + ImageChoiceScript + @");
+                    if (live.source !== " + _json.Serialize(state.ImageChoiceSource) + @")
+                        throw new Error('Картинка или области изменились.');
+                    var area = document.querySelector(selector);
+                    var input = area && area.querySelector('input[type=checkbox]');
+                    if (!input || input.value !== value || input.checked !== checked || input.disabled || input.readOnly ||
+                        area.classList.contains('HitArea_disabled') || area.classList.contains('HitArea_readOnly'))
+                        throw new Error('Область недоступна для выбора.');
+                    return area;
+                })(" + _json.Serialize(live.Markers[i].Selector) + "," + _json.Serialize(live.Controls[i].Value) + "," + _json.Serialize(expected[i]) + ")";
+                await _cdp.ClickElementAsync(target, state.TargetContextId, ct).ConfigureAwait(false);
+                expected[i] = chosen;
+                DateTime deadline = DateTime.UtcNow.AddMilliseconds(600);
+                while (true)
+                {
+                    PageTaskState after = await ReadImageChoiceAsync(state.TargetContextId, ct).ConfigureAwait(false);
+                    if (after.ImageChoiceSource != state.ImageChoiceSource || after.Controls.Count != expected.Count)
+                        throw new InvalidOperationException("Картинка изменилась после клика. Выбор остановлен, ответ не отправлен.");
+                    for (int j = 0; j < expected.Count; j++)
+                        if (j != i && after.Controls[j].Checked != expected[j])
+                            throw new InvalidOperationException("Изменилась другая отметка на картинке. Ответ не отправлен.");
+                    if (after.Controls[i].Checked == chosen) break;
+                    if (DateTime.UtcNow >= deadline)
+                        throw new InvalidOperationException("Клик не изменил нужную отметку на картинке. Ответ не отправлен.");
+                    await Task.Delay(30, ct).ConfigureAwait(false);
+                }
+            }
+            return "choice:" + string.Join(",", indices.ToArray());
+        }
+
+        private static List<TaskMarker> ReadMarkers(Dictionary<string, object> data)
+        {
+            var markers = new List<TaskMarker>();
+            if (data == null || !data.ContainsKey("markers") || !(data["markers"] is ArrayList)) return markers;
+            foreach (Dictionary<string, object> marker in (ArrayList)data["markers"])
+                markers.Add(new TaskMarker
+                {
+                    Kind = GetString(marker, "kind"),
+                    Index = Convert.ToInt32(marker["index"]),
+                    Selector = GetString(marker, "selector")
+                });
+            return markers;
+        }
+
+        private async Task<PageTaskState> ReadDragImageAsync(int? contextId, bool includeImages, CancellationToken ct)
+        {
+            object raw = await _cdp.EvaluateAsync(DragImageScript + (includeImages ? "(true)" : "(false)"), contextId, ct).ConfigureAwait(false);
+            var data = _json.Deserialize<Dictionary<string, object>>(Convert.ToString(raw));
+            var state = new PageTaskState
+            {
+                IsDragImage = GetBool(data, "hasDragImage"),
+                IsDragInProgress = GetBool(data, "dragging"),
+                DragImageSource = GetString(data, "source")
+            };
+            state.Markers = ReadMarkers(data);
+            if (!state.IsDragImage) return state;
+            var groups = new Dictionary<int, string>();
+            if (includeImages)
+            {
+                foreach (Dictionary<string, object> group in (ArrayList)data["groups"])
+                {
+                    ct.ThrowIfCancellationRequested();
+                    groups.Add(Convert.ToInt32(group["index"]), await OcrHelper.RecognizePngBase64Async(GetString(group, "img"), true).ConfigureAwait(false));
+                }
+            }
+            foreach (Dictionary<string, object> item in (ArrayList)data["items"])
+            {
+                ct.ThrowIfCancellationRequested();
+                string label = GetString(item, "label");
+                if (includeImages && string.IsNullOrEmpty(label))
+                    label = await OcrHelper.RecognizePngBase64Async(GetString(item, "img")).ConfigureAwait(false);
+                state.DragItems.Add(new DragNode
+                {
+                    Index = Convert.ToInt32(item["index"]),
+                    Key = GetString(item, "key"),
+                    Label = string.IsNullOrEmpty(label) ? "Карточка " + (Convert.ToInt32(item["index"]) + 1) : label,
+                    TargetIndex = item["targetIndex"] == null ? (int?)null : Convert.ToInt32(item["targetIndex"]),
+                    X = Convert.ToInt32(item["x"]),
+                    Y = Convert.ToInt32(item["y"])
+                });
+            }
+            foreach (Dictionary<string, object> target in (ArrayList)data["targets"])
+            {
+                ct.ThrowIfCancellationRequested();
+                string label = GetString(target, "label");
+                int group = Convert.ToInt32(target["group"]);
+                if (string.IsNullOrEmpty(label) && group >= 0)
+                {
+                    string title;
+                    groups.TryGetValue(group, out title);
+                    label = (string.IsNullOrEmpty(title) ? "Группа " + (group + 1) + " слева направо" : title) +
+                        ", место " + (Convert.ToInt32(target["row"]) + 1);
+                }
+                if (includeImages && string.IsNullOrEmpty(label))
+                    label = await OcrHelper.RecognizePngBase64Async(GetString(target, "img")).ConfigureAwait(false);
+                state.DropTargets.Add(new DragNode
+                {
+                    Index = Convert.ToInt32(target["index"]),
+                    Label = string.IsNullOrEmpty(label) ? "Место " + (Convert.ToInt32(target["index"]) + 1) : label,
+                    X = Convert.ToInt32(target["x"]),
+                    Y = Convert.ToInt32(target["y"])
+                });
+            }
+            return state;
+        }
+
+        private async Task<string> ApplyDragImageAsync(PageTaskState state, ArrayList moves, CancellationToken ct)
+        {
+            var pending = new List<KeyValuePair<int, int>>();
+            foreach (Dictionary<string, object> move in moves)
+                pending.Add(new KeyValuePair<int, int>(Convert.ToInt32(move["itemIndex"]), Convert.ToInt32(move["targetIndex"])));
+            int moved = 0;
+            while (pending.Count > 0)
+            {
+                PageTaskState live = await ReadDragImageAsync(state.TargetContextId, false, ct).ConfigureAwait(false);
+                if (!live.IsDragImage || live.IsDragInProgress || live.DragImageSource != state.DragImageSource ||
+                    live.DragItems.Count != state.DragItems.Count || live.DropTargets.Count != state.DropTargets.Count)
+                    throw new InvalidOperationException("Карточки или места изменились. Распознайте задание заново и подтвердите новый план.");
+                var cards = new Dictionary<string, DragNode>(StringComparer.Ordinal);
+                foreach (DragNode card in live.DragItems)
+                {
+                    if (cards.ContainsKey(card.Key))
+                        throw new InvalidOperationException("Не удалось однозначно различить одинаковые карточки. Перетаскивание остановлено.");
+                    cards.Add(card.Key, card);
+                }
+                foreach (DragNode card in state.DragItems)
+                    if (!cards.ContainsKey(card.Key))
+                        throw new InvalidOperationException("Набор карточек изменился. Распознайте задание заново.");
+                int next = pending.FindIndex(move => !live.DragItems.Exists(card =>
+                    card.TargetIndex == move.Value && card.Key != state.DragItems[move.Key].Key));
+                if (next < 0)
+                    throw new InvalidOperationException("Целевые места заняты другими карточками. Освободите их и распознайте задание заново.");
+                KeyValuePair<int, int> step = pending[next];
+                DragNode source = cards[state.DragItems[step.Key].Key];
+                DragNode target = live.DropTargets[step.Value];
+                if (source.TargetIndex != step.Value)
+                {
+                    await _cdp.DragAsync(source.X, source.Y, target.X, target.Y, ct).ConfigureAwait(false);
+                    await Task.Delay(220, ct).ConfigureAwait(false);
+                    PageTaskState after = await ReadDragImageAsync(state.TargetContextId, false, ct).ConfigureAwait(false);
+                    DragNode placed = after.DragItems.Find(card => card.Key == source.Key);
+                    if (placed == null || placed.TargetIndex != step.Value)
+                        throw new InvalidOperationException("Карточка не попала в выбранное место. Перетаскивание остановлено, ответ не отправлен.");
+                    moved++;
+                }
+                pending.RemoveAt(next);
+            }
+            return "drag:" + moved;
+        }
+
         private async Task<List<DragNode>> GetCurrentDragNodesAsync(CancellationToken ct)
         {
             const string script = @"(function() {
@@ -1463,13 +1704,15 @@ namespace YandexSolver
             sb.AppendLine("Условие:");
             sb.AppendLine(state.QuestionText);
             sb.AppendLine();
-            sb.AppendLine("Доступные элементы ввода:");
+            sb.AppendLine(state.IsImageChoice ? "Области для выбора на картинке:" : "Доступные элементы ввода:");
             foreach (TaskControl ctrl in state.Controls)
             {
                 sb.AppendFormat("- index={0}, kind={1}, label=\"{2}\", value=\"{3}\"",
                     ctrl.Index, ctrl.Kind, ctrl.Label, ctrl.Value);
                 sb.AppendLine();
             }
+            if (state.IsImageChoice)
+                sb.AppendLine("Это выбор областей кликами, не ввод текста и не перетаскивание. x/y задают левый верхний угол области в процентах от картинки. Сопоставь области с изображением. Номер области начинается с 1, а indices с 0: область 1 = index 0. Верни все подходящие индексы; их количество определяется условием.");
             if (state.DragItems.Count > 0)
             {
                 if (state.IsReorderList)
@@ -1486,15 +1729,19 @@ namespace YandexSolver
                     sb.AppendLine("Перетаскиваемые карточки (dragItems):");
                     foreach (DragNode d in state.DragItems)
                     {
-                        sb.AppendFormat("- itemIndex={0}, text=\"{1}\"", d.Index, d.Label);
+                        sb.AppendFormat("- itemIndex={0}, text=\"{1}\", x={2}, y={3}, currentTargetIndex={4}",
+                            d.Index, d.Label, d.X, d.Y, d.TargetIndex.HasValue ? d.TargetIndex.Value.ToString() : "none");
                         sb.AppendLine();
                     }
                     sb.AppendLine("Целевые зоны (dropTargets):");
                     foreach (DragNode t in state.DropTargets)
                     {
-                        sb.AppendFormat("- targetIndex={0}, label=\"{1}\"", t.Index, t.Label);
+                        sb.AppendFormat("- targetIndex={0}, label=\"{1}\", x={2}, y={3}", t.Index, t.Label, t.X, t.Y);
                         sb.AppendLine();
                     }
+                    sb.AppendLine("Координаты x/y заданы в пикселях от левого верхнего угла видимой страницы. Сопоставь места с подписями групп на скриншоте.");
+                    if (state.IsDragImage)
+                        sb.AppendLine("Каждый targetIndex обозначает отдельное место для одной карточки, а не всю группу. Не используй одно место дважды; внутри нужной группы выбирай разные места. Карточки с currentTargetIndex уже размещены, но их можно перенести в другое место.");
                 }
             }
             if (!string.IsNullOrEmpty(retryNote))
@@ -1511,7 +1758,7 @@ namespace YandexSolver
             sb.AppendLine("Верни строго JSON одного из форматов:");
             sb.AppendLine("1) Для выбора вариантов (radio/checkbox): {\"type\":\"choice\",\"indices\":[0]}");
             sb.AppendLine("   - Если kind=radio: выбери ровно 1 индекс.");
-            sb.AppendLine("   - Если kind=checkbox (квадратики): в Яндекс Учебнике обычно 2 и более верных ответа — обязательно укажи ВСЕ подходящие индексы (не меньше 2).");
+            sb.AppendLine(state.IsImageChoice ? "   - Для областей на картинке укажи только подходящие индексы, даже если подходит одна область." : "   - Если kind=checkbox (квадратики): в Яндекс Учебнике обычно 2 и более верных ответа — обязательно укажи ВСЕ подходящие индексы (не меньше 2).");
             sb.AppendLine("2) Для ввода текста/чисел/кода/списков по порядку: {\"type\":\"inputs\",\"values\":[\"ответ\"]}");
             sb.AppendLine("   - Для kind=dropdown укажи в values точный текст выбранного пункта для каждого выпадающего списка по порядку.");
             sb.AppendLine("   - ВАЖНО для kind=code: поле value содержит ВЕСЬ код файла! Верни в values ПОЛНЫЙ обновлённый код всего файла целиком (сохранив <html>, <head>, <style>, <body> и прочий шаблон), а не только добавленный фрагмент.");

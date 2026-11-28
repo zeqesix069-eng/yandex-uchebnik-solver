@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+    body { margin: 0; padding: 32px; min-height: 1700px; font: 20px Arial; }
+    main { max-width: 900px; }
+    .MarkerChooseImage { position: relative; width: 100%; }
+    .MarkerChooseImage-Background { display: block; width: 100%; }
+    .MarkerChooseImage-HitArea { position: absolute; box-sizing: border-box; cursor: pointer; }
+    .MarkerChooseImage-HitArea input { position: absolute; opacity: 0; width: 0; height: 0; margin: 0; }
+    .HitArea_checked { outline: 3px solid #19804a; background: #19804a22; }
+    button { padding: 12px 24px; margin-top: 20px; font: inherit; }
+</style>
+<main class="problem__block-list">
+    <p>Отметьте на картинке подозрительные элементы письма.</p>
+    <div class="MarkerChooseImage" style="display:none"><label class="MarkerChooseImage-HitArea"><input type="checkbox" value="hidden"></label></div>
+    <div class="MarkerChooseImage" id="picture"><img class="MarkerChooseImage-Background" id="background"></div>
+    <button onclick="submissions++">Ответить</button>
+</main>
+<script>
+    var picture = document.getElementById('picture');
+    var background = document.getElementById('background');
+    var selected = new Set([1, 4]);
+    var presses = 0, submissions = 0, clicks = [], rejectClicks = false, wrongChoice = false;
+    var names = ['Отправитель', 'Адрес отправителя', 'Тема письма', 'Обращение', 'Ссылка', 'Текст письма', 'Вложение', 'Подпись', 'Адрес сайта'];
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600"><rect width="900" height="600" fill="#f4f6fa"/>';
+    names.forEach(function(name, index) {
+        var x = 36 + index % 3 * 288, y = 48 + Math.floor(index / 3) * 180;
+        svg += '<rect x="' + x + '" y="' + y + '" width="252" height="132" rx="8" fill="white" stroke="#c5cbd5"/><text x="' + (x + 12) + '" y="' + (y + 65) + '" font-family="Arial" font-size="20" fill="#202633">' + name + '</text>';
+    });
+    svg += '</svg>';
+    function renderAreas() {
+        picture.querySelectorAll('label').forEach(function(area) { area.remove(); });
+        names.forEach(function(name, index) {
+            var area = document.createElement('label');
+            area.className = 'MarkerChooseImage-HitArea HitArea' + (selected.has(index) ? ' HitArea_checked' : '');
+            area.style.cssText = 'left:' + (4 + index % 3 * 32) + '%;top:' + (8 + Math.floor(index / 3) * 30) + '%;width:28%;height:22%';
+            var input = document.createElement('input');
+            input.type = 'checkbox';
+            input.value = 'region-' + index;
+            input.checked = selected.has(index);
+            area.appendChild(input);
+            area.addEventListener('mousedown', function() { presses++; });
+            input.addEventListener('change', function(event) {
+                clicks.push({ index: index, checked: input.checked, trusted: event.isTrusted });
+                var chosen = input.checked;
+                input.checked = selected.has(index);
+                if (rejectClicks) return;
+                setTimeout(function() {
+                    var target = wrongChoice ? (index + 1) % names.length : index;
+                    if (chosen) selected.add(target); else selected.delete(target);
+                    picture.style.marginTop = (clicks.length % 2 * 35) + 'px';
+                    renderAreas();
+                }, 40);
+            });
+            picture.appendChild(area);
+        });
+    }
+    background.onload = function() { renderAreas(); window.fixtureReady = true; };
+    background.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+</script>
