@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using YandexSolver;
 
 internal static class UiChecks
@@ -72,19 +73,31 @@ internal static class UiChecks
     }
 
     [STAThread]
-    public static void Main(string[] args)
+    public static int Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         var app = new App();
         app.InitializeComponent();
-        app.StartupUri = new Uri("/YandexSolver;component/MainWindow.xaml", UriKind.Relative);
-        app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
         app.Startup += (sender, e) =>
         app.Dispatcher.BeginInvoke(new Action(async () =>
         {
             try
             {
+                var accessWindow = app.MainWindow as AccessWindow;
+                Check(accessWindow != null && app.Windows.Count == 1, "startup opens only the access dialog");
+                var keyBox = (PasswordBox)accessWindow.FindName("AccessKeyBox");
+                var unlockButton = (Button)accessWindow.FindName("UnlockButton");
+                var keyError = (TextBlock)accessWindow.FindName("ErrorText");
+                keyBox.Password = "invalid";
+                unlockButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Check(accessWindow.IsVisible && app.Windows.Count == 1 && keyError.IsVisible, "invalid access key keeps the main window closed");
+                using (var reader = new StreamReader(typeof(App).Assembly.GetManifestResourceStream("access-key.txt")))
+                    keyBox.Password = reader.ReadToEnd().Trim();
+                unlockButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await Dispatcher.Yield(DispatcherPriority.Background);
                 window = (MainWindow)app.MainWindow;
+                Check(window.IsVisible && app.Windows.Count == 1, "public access key opens the main window");
+                app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
                 cdp = (CdpClient)typeof(MainWindow).GetField("_cdp", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(window);
                 await cdp.ConnectAsync(CdpClient.FindTargetWebSocketUrl(int.Parse(args[0])), CancellationToken.None);
                 await cdp.SendCommandAsync("Page.navigate", new System.Collections.Generic.Dictionary<string, object> { { "url", args[2] } }, CancellationToken.None);
@@ -250,6 +263,6 @@ internal static class UiChecks
                 app.Shutdown(1);
             }
         }));
-        app.Run();
+        return app.Run();
     }
 }

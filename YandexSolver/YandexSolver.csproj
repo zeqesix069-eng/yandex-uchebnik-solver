@@ -40,6 +40,14 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
+    <Page Include="AccessWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Compile Include="AccessWindow.xaml.cs">
+      <DependentUpon>AccessWindow.xaml</DependentUpon>
+      <SubType>Code</SubType>
+    </Compile>
     <Compile Include="App.xaml.cs">
       <DependentUpon>App.xaml</DependentUpon>
       <SubType>Code</SubType>
@@ -66,6 +74,9 @@
   <ItemGroup>
     <EmbeddedResource Include="$(NativeCorePath)">
       <LogicalName>SolverCore.dll</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\access-key.txt">
+      <LogicalName>access-key.txt</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
