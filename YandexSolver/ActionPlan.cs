@@ -22,6 +22,8 @@ namespace YandexSolver
                 state.IsCorrectBanner, state.IsErrorBanner, state.IsReorderList,
                 state.IsDragImage, state.IsDragInProgress, state.DragImageSource,
                 state.IsImageChoice, state.ImageChoiceSource,
+                state.IsProgramTask, state.CanRunProgram, state.CanSubmitProgram, state.ProgramTestsFailed, state.ProgramExample,
+                ProgramEditor = state.IsProgramTask && state.Markers.Count == 1 ? state.Markers[0].Selector : null,
                 Controls = state.IsImageChoice ? state.Controls.ConvertAll(control => new TaskControl
                 {
                     Index = control.Index, Kind = control.Kind, Value = control.Value, Checked = control.Checked
@@ -37,6 +39,7 @@ namespace YandexSolver
             if (fields == null || !fields.ContainsKey("type")) throw InvalidAnswer();
             string type = Convert.ToString(fields["type"]);
             if (state.IsImageChoice && type != "choice") throw InvalidAnswer();
+            if (state.IsProgramTask && type != "inputs") throw InvalidAnswer();
             var text = new StringBuilder();
             text.AppendLine("Действия с текущим заданием:");
             if (type == "inputs")
@@ -48,6 +51,14 @@ namespace YandexSolver
                     if (!(values[i] is string)) throw InvalidAnswer();
                     TaskControl control = state.Controls[i];
                     if (control.Kind == "radio" || control.Kind == "checkbox") throw InvalidAnswer();
+                    if (state.IsProgramTask)
+                    {
+                        string source = (string)values[i];
+                        if (string.IsNullOrWhiteSpace(source) || source.TrimStart().StartsWith("```", StringComparison.Ordinal))
+                            throw InvalidAnswer();
+                        text.AppendLine("Заполнить редактор следующим кодом:").AppendLine().AppendLine(source);
+                        continue;
+                    }
                     text.AppendLine((control.Kind == "dropdown" || control.Kind == "select" ? "Выбрать в списке " : "Заполнить поле ") +
                         (i + 1) + " «" + control.Label + "»: «" + Convert.ToString(values[i]) + "»");
                 }
@@ -99,7 +110,8 @@ namespace YandexSolver
                 }
             }
             else throw InvalidAnswer();
-            text.AppendLine("Отправка ответа и переход будут показаны отдельно.");
+            text.AppendLine(state.IsProgramTask ? "Запуск тестов и отправка ответа выполняются отдельно." :
+                "Отправка ответа и переход будут показаны отдельно.");
             return new ActionPlan { Json = answer, Preview = text.ToString().TrimEnd(), Fingerprint = GetFingerprint(state) };
         }
 

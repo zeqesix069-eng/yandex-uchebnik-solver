@@ -31,9 +31,18 @@ namespace YandexSolver
             "Мягкие"
         };
 
-        public static void Apply(Window window, string themeName, string accentName, string cornerStyle, double opacity)
+        public static void Apply(Window window, string themeName, string accentName, string cornerStyle, double opacity, bool fading = false)
         {
             ResourceDictionary res = Application.Current.Resources;
+
+            if (window != null)
+                window.Opacity = Math.Max(0.75, Math.Min(1.0, opacity));
+
+            if (fading)
+            {
+                ApplyFading(res);
+                return;
+            }
 
             switch (themeName)
             {
@@ -169,10 +178,32 @@ namespace YandexSolver
                     break;
             }
 
-            if (window != null)
-            {
-                window.Opacity = Math.Max(0.75, Math.Min(1.0, opacity));
-            }
+        }
+
+        private static void ApplyFading(ResourceDictionary res)
+        {
+            SetBrush(res, "BgRootBrush", "#0D0D0E");
+            SetBrush(res, "BgChromeBrush", "#101011");
+            SetBrush(res, "BgSurfaceBrush", "#161618");
+            SetBrush(res, "BgInputBrush", "#1D1D20");
+            SetBrush(res, "BgLogBrush", "#121214");
+            SetBrush(res, "BgHoverBrush", "#2A2A2E");
+            SetBrush(res, "BorderBrush", "#2A2A2C");
+            SetBrush(res, "BorderHoverBrush", "#4D4B51");
+            SetBrush(res, "BorderFocusBrush", "#B9B4D9");
+            SetBrush(res, "TextPrimaryBrush", "#F4F2EE");
+            SetBrush(res, "TextMutedBrush", "#AAA8AC");
+            SetBrush(res, "AccentBrush", "#514867");
+            SetBrush(res, "AccentHoverBrush", "#60557C");
+            SetBrush(res, "AccentPressedBrush", "#453D5B");
+            SetBrush(res, "NavSelectionBrush", "#252526");
+            SetBrush(res, "NavInkBrush", "#F7F4EF");
+            SetBrush(res, "DangerInkBrush", "#FFA7B4");
+            res["WindowRadius"] = new CornerRadius(16);
+            res["HeaderRadius"] = new CornerRadius(16, 16, 0, 0);
+            res["FooterRadius"] = new CornerRadius(0, 0, 16, 16);
+            res["CardRadius"] = new CornerRadius(13);
+            res["ControlRadius"] = new CornerRadius(9);
         }
 
         private static Brush Blend(Color background, Color foreground, double amount)

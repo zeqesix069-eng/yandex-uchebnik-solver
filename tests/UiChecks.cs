@@ -98,6 +98,34 @@ internal static class UiChecks
                 window = (MainWindow)app.MainWindow;
                 Check(window.IsVisible && app.Windows.Count == 1, "public access key opens the main window");
                 app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                var design = Control<ComboBox>("DesignCombo");
+                var fadingHeader = Control<FrameworkElement>("FadingHeader");
+                var classicRail = Control<FrameworkElement>("ClassicRail");
+                var workspaceHero = Control<FrameworkElement>("WorkspaceHero");
+                Check(design.SelectedIndex == 0 && fadingHeader.IsVisible && !classicRail.IsVisible && workspaceHero.IsVisible,
+                    "existing profiles start with the Fading workspace and home artwork");
+                Capture(Path.Combine(args[1], "edutools-fading-workspace.png"));
+                Control<RadioButton>("SettingsTabRadio").IsChecked = true;
+                design.SelectedIndex = 1;
+                window.UpdateLayout();
+                Check(classicRail.IsVisible && !fadingHeader.IsVisible && Control<FrameworkElement>("SettingsPanel").IsVisible &&
+                    Control<ComboBox>("ThemeCombo").IsEnabled, "switching to classic restores sidebar and preserves the active settings panel");
+                Invoke("SaveSettings_Click", null, new RoutedEventArgs());
+                Check(!AppSettings.Load().UseFadingLayout, "saving settings persists classic layout");
+                Control<RadioButton>("WorkTabRadio").IsChecked = true;
+                Capture(Path.Combine(args[1], "edutools-classic-workspace.png"));
+                Check(!workspaceHero.IsVisible && Control<TextBlock>("WorkspaceTitle").Text == "Прохождение заданий",
+                    "classic workspace restores its original heading and omits the home artwork");
+                Control<RadioButton>("SettingsTabRadio").IsChecked = true;
+                design.SelectedIndex = 0;
+                window.UpdateLayout();
+                Check(fadingHeader.IsVisible && !classicRail.IsVisible && Control<FrameworkElement>("SettingsPanel").IsVisible &&
+                    !Control<ComboBox>("ThemeCombo").IsEnabled && Control<TextBox>("ModelBox").Text == "test-model",
+                    "switching back to Fading restores horizontal navigation and keeps provider settings");
+                Invoke("SaveSettings_Click", null, new RoutedEventArgs());
+                Check(AppSettings.Load().UseFadingLayout, "saving settings persists Fading layout");
+                Capture(Path.Combine(args[1], "edutools-design-settings.png"));
+                Control<RadioButton>("WorkTabRadio").IsChecked = true;
                 cdp = (CdpClient)typeof(MainWindow).GetField("_cdp", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(window);
                 await cdp.ConnectAsync(CdpClient.FindTargetWebSocketUrl(int.Parse(args[0])), CancellationToken.None);
                 await cdp.SendCommandAsync("Page.navigate", new System.Collections.Generic.Dictionary<string, object> { { "url", args[2] } }, CancellationToken.None);
@@ -247,6 +275,67 @@ internal static class UiChecks
                 Invoke("CancelPlan_Click", null, new RoutedEventArgs());
                 await run;
                 Check(Convert.ToInt32(await Evaluate("submissions")) == 0, "cancelling image submit preserves the selected areas without sending the answer");
+
+                await cdp.SendCommandAsync("Page.navigate", new System.Collections.Generic.Dictionary<string, object>
+                {
+                    { "url", new Uri(new Uri(args[2]), "/programtask").AbsoluteUri }
+                }, CancellationToken.None);
+                DateTime programReadyBy = DateTime.UtcNow.AddSeconds(10);
+                while (!(bool)await Evaluate("!!document.getElementById('program')"))
+                {
+                    if (DateTime.UtcNow > programReadyBy) throw new TimeoutException("Program task did not load.");
+                    await Task.Delay(30);
+                }
+                var readProgram = new LessonAutomation(cdp);
+                PageTaskState programState = await readProgram.ExtractStateAsync(CancellationToken.None, false);
+                Check(programState.IsProgramTask && programState.Controls.Count == 1 && programState.Controls[0].Kind == "code" &&
+                    programState.CanRunProgram && !programState.CanSubmitProgram, "recognizes code editor and disabled submit control");
+                Check(programState.QuestionText.Contains("Выведите") && programState.ProgramExample.Contains("3600\n1.02"),
+                    "reads condition and multiline stdin independently of the editor");
+                run = (Task)Invoke("RunSolverAsync", false);
+                await WaitUntil(() => Control<Button>("ConfirmButton").IsEnabled && Control<TextBox>("ActionPreviewBox").Text.Contains("Заполнить редактор"));
+                Check((bool)await Evaluate("program.value === '' && runs === 0 && submissions === 0"), "program preview leaves browser untouched");
+                Invoke("Confirm_Click", null, new RoutedEventArgs());
+                await WaitUntil(() => Control<Button>("ConfirmButton").IsEnabled && Control<TextBox>("ActionPreviewBox").Text.StartsWith("Нажать кнопку «Запустить»"));
+                Check((bool)await Evaluate("program.value === expectedProgram && runs === 0 && submissions === 0"), "writes complete program before requesting permission to run it");
+                Invoke("Confirm_Click", null, new RoutedEventArgs());
+                await WaitForSubmit();
+                Check((bool)await Evaluate("runs === 1 && submissions === 0 && !submit.disabled"), "waits for test results before presenting a distinct submission preview");
+                Invoke("Confirm_Click", null, new RoutedEventArgs());
+                await run;
+                Check((bool)await Evaluate("runs === 1 && submissions === 1"), "submits the tested program after approval");
+
+                await cdp.SendCommandAsync("Page.navigate", new System.Collections.Generic.Dictionary<string, object>
+                {
+                    { "url", new Uri(new Uri(args[2]), "/programtask?editor=codemirror").AbsoluteUri }
+                }, CancellationToken.None);
+                programReadyBy = DateTime.UtcNow.AddSeconds(10);
+                while (!(bool)await Evaluate("!!document.querySelector('.CodeMirror')"))
+                {
+                    if (DateTime.UtcNow > programReadyBy) throw new TimeoutException("CodeMirror fixture did not load.");
+                    await Task.Delay(30);
+                }
+                programState = await readProgram.ExtractStateAsync(CancellationToken.None, false);
+                Check(programState.IsProgramTask && programState.Controls.Count == 1 && programState.Controls[0].Label.Contains("python"),
+                    "identifies the document editor without targeting its internal textarea");
+                run = (Task)Invoke("RunSolverAsync", false);
+                await WaitUntil(() => Control<Button>("ConfirmButton").IsEnabled && Control<TextBox>("ActionPreviewBox").Text.Contains("Заполнить редактор"));
+                await Evaluate("program.value = '# edit during preview'");
+                Invoke("Confirm_Click", null, new RoutedEventArgs());
+                await run;
+                Check((bool)await Evaluate("program.value === '# edit during preview' && runs === 0 && submissions === 0"),
+                    "editing code during confirmation invalidates a pending program plan");
+                await Evaluate("program.value = ''; forceFailure = true");
+                run = (Task)Invoke("RunSolverAsync", false);
+                await WaitUntil(() => Control<Button>("ConfirmButton").IsEnabled && Control<TextBox>("ActionPreviewBox").Text.Contains("Заполнить редактор"));
+                Invoke("Confirm_Click", null, new RoutedEventArgs());
+                await WaitUntil(() => Control<Button>("ConfirmButton").IsEnabled && Control<TextBox>("ActionPreviewBox").Text.StartsWith("Нажать кнопку «Запустить»"));
+                Invoke("Confirm_Click", null, new RoutedEventArgs());
+                await run;
+                Check(Control<TextBlock>("StatusText").Text.Contains("не прошла тесты") &&
+                    (bool)await Evaluate("program.value === expectedProgram && runs === 1 && submissions === 0"),
+                    "writes through the editor API and stops after failed tests");
+
                 using (var observer = new CdpClient())
                 {
                     await observer.ConnectAsync(CdpClient.FindTargetWebSocketUrl(int.Parse(args[0])), CancellationToken.None);

@@ -22,6 +22,7 @@ namespace YandexSolver
         public bool SkipTheory { get; set; }
         public bool RetryOnWrong { get; set; }
         public bool ConfirmActions { get; set; }
+        public bool UseFadingLayout { get; set; }
         public string Theme { get; set; }
         public string Accent { get; set; }
         public string CornerStyle { get; set; }
@@ -47,6 +48,7 @@ namespace YandexSolver
             SkipTheory = true;
             RetryOnWrong = true;
             ConfirmActions = true;
+            UseFadingLayout = true;
             Theme = "Dark (Slate)";
             Accent = "Синий";
             CornerStyle = "Стандарт";
@@ -168,6 +170,9 @@ namespace YandexSolver
                         if (bool.TryParse(val, out boolVal))
                             settings.ConfirmActions = boolVal;
                         break;
+                    case "interface_layout":
+                        settings.UseFadingLayout = !string.Equals(val, "classic", StringComparison.OrdinalIgnoreCase);
+                        break;
                     case "theme":
                         settings.Theme = val;
                         break;
@@ -225,6 +230,7 @@ namespace YandexSolver
             sb.AppendLine("skip_theory=" + SkipTheory);
             sb.AppendLine("retry_on_wrong=" + RetryOnWrong);
             sb.AppendLine("confirm_actions=" + ConfirmActions);
+            sb.AppendLine("interface_layout=" + (UseFadingLayout ? "fading" : "classic"));
             sb.AppendLine("theme=" + (Theme ?? "Dark (Slate)"));
             sb.AppendLine("accent=" + (Accent ?? "Синий"));
             sb.AppendLine("corner_style=" + (CornerStyle ?? "Стандарт"));

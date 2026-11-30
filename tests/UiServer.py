@@ -23,6 +23,8 @@ class FixtureServer(BaseHTTPRequestHandler):
             data = pathlib.Path(__file__).with_name("DragImage.html").read_bytes()
         elif self.path.startswith("/imagechoice"):
             data = pathlib.Path(__file__).with_name("ImageChoice.html").read_bytes()
+        elif self.path.startswith("/programtask"):
+            data = pathlib.Path(__file__).with_name("ProgramTask.html").read_bytes()
         else:
             data = html.encode("utf-8")
         self.send_response(200)
@@ -41,6 +43,10 @@ class FixtureServer(BaseHTTPRequestHandler):
                       for index, slot in enumerate([1, 2, 3, 4, 7, 8, 0, 9, 10])]}
         if not explanation and "Области для выбора на картинке" in json.dumps(body, ensure_ascii=False):
             answer = {"type": "choice", "indices": [0, 4, 8]}
+        if not explanation and "полный исходный код" in json.dumps(body, ensure_ascii=False):
+            contents = json.dumps(body, ensure_ascii=False)
+            assert "Сравните тактовые частоты" in contents and "3600" in contents and "1.02" in contents
+            answer = {"type": "inputs", "values": ["input()\nprint(float(input()) / float(input()))"]}
         stream = event("response.reasoning_summary_text.delta", delta="Краткое резюме: проверка сложения.")
         stream += event("response.reasoning_text.delta", delta="hidden reasoning")
         stream += event("response.completed", response=response(json.dumps(answer, ensure_ascii=False)))

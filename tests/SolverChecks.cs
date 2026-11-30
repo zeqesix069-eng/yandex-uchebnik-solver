@@ -1,11 +1,34 @@
 using System;
 using System.Collections.Generic;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using YandexSolver;
 
 internal static class SolverChecks
 {
     private static int passed;
+
+    private sealed class ReleaseResponses : HttpMessageHandler
+    {
+        private readonly Queue<Func<HttpResponseMessage>> responses;
+
+        public int RequestCount { get; private set; }
+
+        public ReleaseResponses(params Func<HttpResponseMessage>[] responses)
+        {
+            this.responses = new Queue<Func<HttpResponseMessage>>(responses);
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            return Task.FromResult(responses.Dequeue()());
+        }
+    }
 
     private static void Check(bool condition, string name)
     {
@@ -95,17 +118,58 @@ internal static class SolverChecks
         Check(ApiDiagnostic.ExplainError(200, 0, "Response stream did not complete").Contains("не применён"), "incomplete stream is not presented as success");
         var report = new ApiDiagnostic { Provider = "Custom", Model = "test", Address = address, Status = 401, Result = "Неверный ключ" };
         Check(!report.ToReport().Contains(key) && report.ToReport().Contains("Адрес запроса"), "report contains allowlisted diagnostic fields");
-        var release = ReleaseClient.Parse("{\"tag_name\":\"v1.8.0\",\"body\":\"Изменения\",\"assets\":[]}");
+        string installedRelease = "{\"tag_name\":\"v" + ReleaseClient.InstalledVersion.ToString(3) +
+            "\",\"body\":\"Изменения\",\"assets\":[]}";
+        var release = ReleaseClient.Parse(installedRelease);
         Check(!release.IsNewer && release.Notes == "Изменения", "same three-part version is not offered as an update");
-        release = ReleaseClient.Parse("{\"tag_name\":\"v1.9.0\",\"body\":\"\",\"assets\":[]}");
+        release = ReleaseClient.Parse("{\"tag_name\":\"v99.0.0\",\"body\":\"\",\"assets\":[]}");
         Check(release.IsNewer && !release.CanDownload, "new version without verified asset cannot download");
         Reject(() => ReleaseClient.Parse("{\"tag_name\":\"not-a-version\"}"), "invalid release version rejected");
         var asset = new Dictionary<string, object> { { "name", "YandexSolver.exe" }, { "browser_download_url", "https://attacker.test/solver.exe" }, { "size", 10 }, { "digest", "sha256:" + new string('a', 64) } };
-        var fields = new Dictionary<string, object> { { "tag_name", "v1.9.0" }, { "assets", new[] { asset } } };
+        var fields = new Dictionary<string, object> { { "tag_name", "v99.0.0" }, { "assets", new[] { asset } } };
         Reject(() => ReleaseClient.Parse(new JavaScriptSerializer().Serialize(fields)), "external update URL rejected");
-        asset["browser_download_url"] = "https://github.com/zeqesix069-eng/yandex-uchebnik-solver/releases/download/v1.9.0/YandexSolver.exe";
+        asset["browser_download_url"] = "https://github.com/zeqesix069-eng/yandex-uchebnik-solver/releases/download/v99.0.0/YandexSolver.exe";
         Check(ReleaseClient.Parse(new JavaScriptSerializer().Serialize(fields)).CanDownload, "matching release asset with SHA-256 is downloadable");
+        var transient = new ReleaseResponses(
+            () => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable),
+            () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(installedRelease) });
+        using (var client = new HttpClient(transient))
+            Check(!ReleaseClient.CheckAsync(client).GetAwaiter().GetResult().IsNewer && transient.RequestCount == 2,
+                "temporary GitHub HTTP 503 is retried once and recovers");
+        var offline = new ReleaseResponses(
+            () => { throw new HttpRequestException("connect failed"); },
+            () => { throw new HttpRequestException("connect failed"); });
+        ExpectReleaseFailure(offline, "api.github.com", 2);
+        var limited = new ReleaseResponses(() =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.Forbidden);
+            response.Headers.Add("X-RateLimit-Remaining", "0");
+            return response;
+        });
+        ExpectReleaseFailure(limited, "ограничил", 1);
+        var deferred = new ReleaseResponses(() =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(30));
+            return response;
+        });
+        ExpectReleaseFailure(deferred, "HTTP 503", 1);
+        ExpectReleaseFailure(new ReleaseResponses(() => new HttpResponseMessage(HttpStatusCode.NotFound)), "HTTP 404", 1);
         Check(new AppSettings().ConfirmActions, "confirmation defaults to enabled");
         Console.WriteLine("PASS: " + passed + " action, redaction, diagnostic and update checks");
+    }
+
+    private static void ExpectReleaseFailure(ReleaseResponses responses, string message, int attempts)
+    {
+        using (var client = new HttpClient(responses))
+        {
+            try { ReleaseClient.CheckAsync(client).GetAwaiter().GetResult(); }
+            catch (ReleaseCheckException error)
+            {
+                Check(error.Message.Contains(message) && responses.RequestCount == attempts, "release failure: " + message);
+                return;
+            }
+        }
+        throw new InvalidOperationException("Expected release failure: " + message);
     }
 }

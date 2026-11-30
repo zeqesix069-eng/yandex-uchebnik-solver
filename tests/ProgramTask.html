@@ -1,0 +1,69 @@
+<!-- ProgramTask.html -->
+<!doctype html>
+<meta charset="utf-8">
+<title>Задание с программой</title>
+<style>
+    body { display: grid; grid-template-columns: 280px 1fr; gap: 24px; margin: 20px; font: 16px Arial; }
+    textarea { display: block; width: 96%; height: 240px; font: 16px monospace; }
+    pre { min-height: 48px; }
+    button { padding: 9px 16px; }
+</style>
+<aside>
+    <h2>Задание 1</h2>
+    <p>Сравните тактовые частоты компьютеров. Первая строка — название характеристики, следующие две строки — числа.</p>
+    <p>Выведите, во сколько раз первая величина больше второй.</p>
+</aside>
+<main>
+    <textarea id="program" data-language="Python 3" spellcheck="false"></textarea>
+    <section data-test-input>
+        <h3>Ввод</h3>
+        <pre>тактовая частота, МГц
+3600
+1.02</pre>
+    </section>
+    <section>
+        <h3>Вывод</h3>
+        <pre id="output"></pre>
+        <p id="test-result" role="status"></p>
+    </section>
+    <button id="run">Запустить</button>
+    <button id="submit" disabled>Ответить</button>
+    <p id="verdict" role="status"></p>
+</main>
+<script>
+    const program = document.querySelector('#program');
+    const run = document.querySelector('#run');
+    const submit = document.querySelector('#submit');
+    const expectedProgram = 'input()\nprint(float(input()) / float(input()))';
+    var runs = 0;
+    var submissions = 0;
+    var forceFailure = false;
+    if (location.search === '?editor=codemirror') {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'CodeMirror';
+        program.before(wrapper);
+        wrapper.append(program);
+        wrapper.CodeMirror = {
+            getOption: name => name === 'mode' ? 'python' : false,
+            getValue: () => program.value,
+            setValue: source => { program.value = source; },
+        };
+    }
+    run.addEventListener('click', () => {
+        runs++;
+        run.disabled = true;
+        submit.disabled = true;
+        document.querySelector('#test-result').textContent = 'Тесты выполняются';
+        setTimeout(() => {
+            const passed = !forceFailure && program.value === expectedProgram;
+            document.querySelector('#output').textContent = passed ? String(3600 / 1.02) : '';
+            document.querySelector('#test-result').textContent = passed ? 'Все тесты пройдены' : 'Тест 1 не пройден';
+            submit.disabled = !passed;
+            run.disabled = false;
+        }, 850);
+    });
+    submit.addEventListener('click', () => {
+        submissions++;
+        document.querySelector('#verdict').textContent = 'Ответ принят';
+    });
+</script>

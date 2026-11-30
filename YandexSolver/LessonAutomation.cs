@@ -29,6 +29,11 @@ namespace YandexSolver
         public string DragImageSource { get; set; }
         public bool IsImageChoice { get; set; }
         public string ImageChoiceSource { get; set; }
+        public bool IsProgramTask { get; set; }
+        public bool CanRunProgram { get; set; }
+        public bool CanSubmitProgram { get; set; }
+        public bool ProgramTestsFailed { get; set; }
+        public string ProgramExample { get; set; }
         public bool HasVisuals { get; set; }
         public string ScreenshotBase64 { get; set; }
 
@@ -67,7 +72,7 @@ namespace YandexSolver
         public bool Checked { get; set; }
     }
 
-    public sealed class LessonAutomation
+    public sealed partial class LessonAutomation
     {
         private readonly CdpClient _cdp;
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
@@ -281,7 +286,7 @@ namespace YandexSolver
         {
             if (expandSpoilers) await ExpandSpoilersAsync(ct).ConfigureAwait(false);
 
-            const string script = @"(function() {" + MarkerScript + @"
+            const string script = @"(function() {" + MarkerScript + ProgramEditorScript + @"
                 function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
                 function isVisible(el) {
                     if (!el) return false;
@@ -296,6 +301,8 @@ namespace YandexSolver
                 var hasImageChoice = Array.from(blocks.querySelectorAll('.MarkerChooseImage')).some(isVisible);
                 var qText = clean(blocks ? blocks.innerText : '');
                 var bodyText = clean(document.body ? document.body.innerText : '');
+                var program = readProgramTask();
+                if (program) return JSON.stringify(program);
 
                 var buttons = Array.prototype.slice.call(document.querySelectorAll('button, a[role=""button""]'));
                 var hasSubmit = false, hasNext = false, hasFinish = false, hasRetry = false;
@@ -514,6 +521,11 @@ namespace YandexSolver
                 HasVisuals = GetBool(dict, "hasVisuals"),
                 IsDragImage = GetBool(dict, "isDragImage"),
                 IsImageChoice = GetBool(dict, "isImageChoice"),
+                IsProgramTask = GetBool(dict, "isProgramTask"),
+                CanRunProgram = GetBool(dict, "canRunProgram"),
+                CanSubmitProgram = GetBool(dict, "canSubmitProgram"),
+                ProgramTestsFailed = GetBool(dict, "programTestsFailed"),
+                ProgramExample = GetString(dict, "programExample"),
                 IsCorrectBanner = GetBool(dict, "isCorrectBanner"),
                 IsErrorBanner = GetBool(dict, "isErrorBanner")
             };
@@ -521,7 +533,8 @@ namespace YandexSolver
 
             state.Controls = ReadControls(dict);
 
-            if (state.Controls.Count == 0 && !state.IsDragImage && !state.IsImageChoice)
+            if (!state.IsProgramTask && !state.IsDragImage && !state.IsImageChoice &&
+                (state.Controls.Count == 0 || !state.HasSubmit))
             {
                 List<int> childContexts = await _cdp.GetChildFrameContextIdsAsync(ct).ConfigureAwait(false);
                 foreach (int ctxId in childContexts)
@@ -534,13 +547,29 @@ namespace YandexSolver
                         if (frameDict != null && frameDict.ContainsKey("controls") && frameDict["controls"] is ArrayList)
                         {
                             var frameControls = (ArrayList)frameDict["controls"];
-                            if (frameControls.Count > 0 || GetBool(frameDict, "isDragImage") || GetBool(frameDict, "isImageChoice"))
+                            bool frameProgram = GetBool(frameDict, "isProgramTask");
+                            if (frameProgram || (state.Controls.Count == 0 &&
+                                (frameControls.Count > 0 || GetBool(frameDict, "isDragImage") || GetBool(frameDict, "isImageChoice"))))
                             {
                                 state.TargetContextId = ctxId;
                                 state.IsDragImage = GetBool(frameDict, "isDragImage");
                                 state.IsImageChoice = GetBool(frameDict, "isImageChoice");
                                 state.Markers = ReadMarkers(frameDict);
                                 state.Controls = ReadControls(frameDict);
+                                if (frameProgram)
+                                {
+                                    state.IsProgramTask = true;
+                                    state.CanRunProgram = GetBool(frameDict, "canRunProgram");
+                                    state.CanSubmitProgram = GetBool(frameDict, "canSubmitProgram");
+                                    state.ProgramTestsFailed = GetBool(frameDict, "programTestsFailed");
+                                    state.ProgramExample = GetString(frameDict, "programExample");
+                                    state.HasSubmit = GetBool(frameDict, "hasSubmit");
+                                    state.IsCorrectBanner = GetBool(frameDict, "isCorrectBanner");
+                                    state.IsErrorBanner = GetBool(frameDict, "isErrorBanner");
+                                    string frameQuestion = GetString(frameDict, "questionText");
+                                    if (frameQuestion.Length != 0)
+                                        state.QuestionText = frameQuestion;
+                                }
                                 if (state.IsImageChoice)
                                 {
                                     state.HasSubmit = state.HasSubmit || GetBool(frameDict, "hasSubmit");
@@ -888,6 +917,8 @@ namespace YandexSolver
             }
 
             string ansType = GetString(answerDict, "type");
+            if (state.IsProgramTask)
+                return await ApplyProgramAsync(state, (string)((ArrayList)answerDict["values"])[0], ct).ConfigureAwait(false);
             if (state.IsImageChoice)
                 return await ApplyImageChoiceAsync(state, (ArrayList)answerDict["indices"], ct).ConfigureAwait(false);
             if (ansType == "reorder" && answerDict.ContainsKey("order") && answerDict["order"] is ArrayList)
@@ -1400,12 +1431,12 @@ namespace YandexSolver
             return Convert.ToString(raw) ?? string.Empty;
         }
 
-        public async Task<bool> ClickButtonAsync(string[] titles, CancellationToken ct)
+        public async Task<bool> ClickButtonAsync(string[] titles, CancellationToken ct, int? contextId = null)
         {
-            return !string.IsNullOrEmpty(await FindButtonAsync(titles, ct, true).ConfigureAwait(false));
+            return !string.IsNullOrEmpty(await FindButtonAsync(titles, ct, true, contextId).ConfigureAwait(false));
         }
 
-        public async Task<string> FindButtonAsync(string[] titles, CancellationToken ct, bool click = false)
+        public async Task<string> FindButtonAsync(string[] titles, CancellationToken ct, bool click = false, int? contextId = null)
         {
             string titlesJson = _json.Serialize(titles);
             string script = @"(function(targets, click) {
@@ -1417,12 +1448,12 @@ namespace YandexSolver
                     var st = window.getComputedStyle(el);
                     return st.visibility !== 'hidden' && st.display !== 'none';
                 }
-                var btns = document.querySelectorAll('button, a[role=""button""]');
+                var btns = document.querySelectorAll('button, [role=""button""]');
                 var matches = [];
                 for (var i = 0; i < btns.length; i++) {
                     var b = btns[i];
-                    if (!isVisible(b) || b.disabled) continue;
-                    var t = clean(b.innerText);
+                    if (!isVisible(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                    var t = clean(b.innerText || b.getAttribute('aria-label'));
                     for (var k = 0; k < targets.length; k++) {
                         if (t === clean(targets[k]) || (!click && t.indexOf(clean(targets[k])) >= 0)) {
                             matches.push(b);
@@ -1431,12 +1462,12 @@ namespace YandexSolver
                     }
                 }
                 if (matches.length !== 1) return '';
-                var title = (matches[0].innerText || '').replace(/\s+/g, ' ').trim();
+                var title = (matches[0].innerText || matches[0].getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
                 if (click) matches[0].click();
                 return title;
             })(" + titlesJson + ", " + (click ? "true" : "false") + ")";
 
-            object res = await _cdp.EvaluateAsync(script, ct).ConfigureAwait(false);
+            object res = await _cdp.EvaluateAsync(script, contextId, ct).ConfigureAwait(false);
             return Convert.ToString(res) ?? string.Empty;
         }
 
@@ -1750,6 +1781,19 @@ namespace YandexSolver
                 sb.AppendLine("Примечание к прошлой попытке: " + retryNote);
             }
             sb.AppendLine();
+            if (state.IsProgramTask)
+            {
+                if (!string.IsNullOrWhiteSpace(state.ProgramExample))
+                {
+                    sb.AppendLine("Пример стандартного ввода в текущем тесте:");
+                    sb.AppendLine(state.ProgramExample);
+                }
+                if (explain)
+                    sb.AppendLine("Объясни формат ввода и вывода, алгоритм и проверку примеров. Верни только JSON {\"explanation\":\"текст объяснения\"}.");
+                else
+                    sb.AppendLine("Напиши полную программу на языке редактора или на языке, указанном в условии. Если язык не указан и редактор пуст, используй Python 3. Сохрани нужный шаблон. Программа читает входные данные из стандартного ввода и выводит только результат в требуемом формате. Не зашивай пример в код. Верни только JSON {\"type\":\"inputs\",\"values\":[\"полный исходный код с переносами строк\"]}, без Markdown.");
+                return sb.ToString();
+            }
             if (explain)
             {
                 sb.AppendLine("Вместо действий дай понятное учебное объяснение по-русски: правило, основные шаги и проверку результата. Не раскрывай внутренний ход размышлений. Верни только JSON {\"explanation\":\"текст объяснения\"}. Не используй type, indices, values, moves или order.");

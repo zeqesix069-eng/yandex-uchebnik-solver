@@ -47,6 +47,7 @@ namespace YandexSolver
         private int _requestId;
         private bool _hasSummary;
         private bool _isReading;
+        private bool _fadingLayout;
         private bool _isClosing;
         private bool _closeReady;
 
@@ -57,6 +58,7 @@ namespace YandexSolver
             Width = Math.Min(Width, workArea.Width);
             Height = Math.Min(Height, workArea.Height);
             StateChanged += MainWindow_StateChanged;
+            WorkspaceParticles.IsVisibleChanged += (sender, args) => UpdateWorkspaceMotion();
             SourceInitialized += MainWindow_SourceInitialized;
             ApplySettingsToUi(AppSettings.Load());
             VersionText.Text = "Установлена: " + ReleaseClient.InstalledVersion.ToString(3) + " · Доступная: не проверена";
@@ -139,6 +141,7 @@ namespace YandexSolver
             _settings = loaded;
             _suppressUiEvents = true;
             SelectComboByContent(ProviderCombo, _settings.Provider);
+            DesignCombo.SelectedIndex = _settings.UseFadingLayout ? 0 : 1;
             SelectComboByContent(ThemeCombo, _settings.Theme);
             SelectComboByContent(AccentCombo, _settings.Accent);
             SelectComboByContent(CornerCombo, _settings.CornerStyle);
@@ -167,13 +170,14 @@ namespace YandexSolver
             SchoolCodeBox.Text = _settings.SchoolCode;
             StudentLoginBox.Text = _settings.StudentLogin;
 
-            ThemeManager.Apply(this, _settings.Theme, _settings.Accent, _settings.CornerStyle, _settings.WindowOpacity);
+            ApplySelectedAppearance();
             UpdateBossHotkey();
         }
 
         private void ReadSettingsFromUi()
         {
             _settings.Provider = GetSelectedComboText(ProviderCombo, "OpenRouter");
+            _settings.UseFadingLayout = DesignCombo.SelectedIndex == 0;
             _settings.Theme = GetSelectedComboText(ThemeCombo, "Dark (Slate)");
             _settings.Accent = GetSelectedComboText(AccentCombo, "Синий");
             _settings.CornerStyle = GetSelectedComboText(CornerCombo, "Стандарт");
@@ -213,26 +217,41 @@ namespace YandexSolver
 
         private void Shell_SizeChanged(object sender, SizeChangedEventArgs e)
         {
-            if (!e.WidthChanged) return;
-            double width = e.NewSize.Width;
-            bool compactRail = width < 970;
-            RailColumn.Width = new GridLength(compactRail ? 74 : 202);
-            Resources["NavLabelVisibility"] = compactRail ? Visibility.Collapsed : Visibility.Visible;
+            if (e.WidthChanged) UpdateShellLayout(e.NewSize.Width);
+        }
+
+        private void UpdateShellLayout(double width)
+        {
+            bool compactNavigation = width < (_fadingLayout ? 820 : 970);
+            RailColumn.Width = new GridLength(_fadingLayout ? 0 : compactNavigation ? 74 : 202);
+            Resources["NavLabelVisibility"] = compactNavigation ? Visibility.Collapsed : Visibility.Visible;
+            ConnectionPillText.Visibility = _fadingLayout && width < 985 ? Visibility.Collapsed : Visibility.Visible;
 
             bool wrapCommands = width < 1240;
-            Grid.SetColumn(RunCommands, wrapCommands ? 0 : 1);
-            Grid.SetColumnSpan(RunCommands, wrapCommands ? 2 : 1);
-            Grid.SetRow(RunCommands, wrapCommands ? 1 : 0);
-            RunCommands.Margin = wrapCommands ? new Thickness(0, 10, 0, 0) : new Thickness(12, 4, 0, 0);
+            bool showArtwork = _fadingLayout && width >= 820;
+            WorkspaceArtwork.Visibility = showArtwork ? Visibility.Visible : Visibility.Collapsed;
+            IntroArtColumn.Width = showArtwork ? new GridLength(1.12, GridUnitType.Star) : GridLength.Auto;
+            WorkspaceHeading.Margin = _fadingLayout ? new Thickness(32, showArtwork ? 104 : 25, 10, 0) : new Thickness(0);
+            Grid.SetColumn(RunCommands, _fadingLayout || wrapCommands ? 0 : 1);
+            Grid.SetColumnSpan(RunCommands, !_fadingLayout && wrapCommands ? 2 : 1);
+            Grid.SetRow(RunCommands, _fadingLayout || wrapCommands ? 1 : 0);
+            RunCommands.Margin = _fadingLayout ? new Thickness(32, 22, 8, showArtwork ? 117 : 32) :
+                wrapCommands ? new Thickness(0, 10, 0, 0) : new Thickness(12, 4, 0, 0);
 
-            bool stacked = width < 860;
+            bool stacked = width < (_fadingLayout ? 780 : 860);
             WorkGutter.Width = new GridLength(stacked ? 0 : 14);
             LogColumn.Width = new GridLength(stacked ? 0 : 1, GridUnitType.Star);
             Grid.SetColumn(JournalCard, stacked ? 0 : 2);
             Grid.SetRow(JournalCard, stacked ? 1 : 0);
             JournalCard.Height = stacked ? 196 : double.NaN;
             JournalCard.Margin = new Thickness(0, stacked ? 14 : 0, 0, 0);
-            WorkCanvas.MinHeight = stacked ? 1060 : 850;
+            WorkCanvas.MinHeight = (stacked ? 1060 : 850) + (_fadingLayout ? (showArtwork ? 310 : 170) : 0);
+        }
+
+        private void UpdateWorkspaceMotion()
+        {
+            WorkspaceParticles.SetAnimationEnabled(WorkspaceParticles.IsVisible && WindowState != WindowState.Minimized &&
+                SystemParameters.ClientAreaAnimation);
         }
 
         private void Maximize_Click(object sender, RoutedEventArgs e)
@@ -242,6 +261,7 @@ namespace YandexSolver
 
         private void MainWindow_StateChanged(object sender, EventArgs e)
         {
+            UpdateWorkspaceMotion();
             bool maximized = WindowState == WindowState.Maximized;
             ShellFrame.Padding = maximized ? SystemParameters.WindowResizeBorderThickness : new Thickness(0);
             MaximizeButton.Content = maximized ? "\uE923" : "\uE922";
@@ -287,6 +307,7 @@ namespace YandexSolver
 
         protected override void OnClosed(EventArgs e)
         {
+            WorkspaceParticles.SetAnimationEnabled(false);
             if (_runCts != null)
             {
                 _runCts.Cancel();
@@ -331,16 +352,8 @@ namespace YandexSolver
 
         private void Appearance_Changed(object sender, SelectionChangedEventArgs e)
         {
-            if (_suppressUiEvents || ThemeCombo == null || AccentCombo == null || CornerCombo == null)
-            {
-                return;
-            }
-            ThemeManager.Apply(
-                this,
-                GetSelectedComboText(ThemeCombo, "Dark (Slate)"),
-                GetSelectedComboText(AccentCombo, "Синий"),
-                GetSelectedComboText(CornerCombo, "Стандарт"),
-                OpacitySlider != null ? OpacitySlider.Value : 1.0);
+            if (!_suppressUiEvents && OpacitySlider != null)
+                ApplySelectedAppearance();
         }
 
         private void OpacitySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -350,12 +363,84 @@ namespace YandexSolver
                 return;
             }
             OpacityValueText.Text = Math.Round(e.NewValue * 100) + "%";
+            Opacity = Math.Max(0.75, Math.Min(1.0, e.NewValue));
+        }
+
+        private void ApplySelectedAppearance()
+        {
+            bool fading = DesignCombo.SelectedIndex == 0;
             ThemeManager.Apply(
                 this,
                 GetSelectedComboText(ThemeCombo, "Dark (Slate)"),
                 GetSelectedComboText(AccentCombo, "Синий"),
                 GetSelectedComboText(CornerCombo, "Стандарт"),
-                e.NewValue);
+                OpacitySlider.Value,
+                fading);
+            ThemeCombo.IsEnabled = AccentCombo.IsEnabled = CornerCombo.IsEnabled = !fading;
+            if (fading == _fadingLayout) return;
+
+            _fadingLayout = fading;
+            Style navStyle = (Style)FindResource(fading ? "FadingNavTabStyle" : "NavTabStyle");
+            foreach (RadioButton tab in new[] { WorkTabRadio, DatalessonTabRadio, InformaticsTabRadio, SettingsTabRadio })
+            {
+                Panel classicHost = tab == SettingsTabRadio ? ClassicSettingsNavigation : ClassicNavigation;
+                MoveShellElement(tab, fading ? FadingNavigation : classicHost, tab == SettingsTabRadio && !fading ? 1 : -1);
+                tab.Style = navStyle;
+            }
+            Panel titleBar = fading ? (Panel)FadingHeaderRight : ClassicHeaderContent;
+            MoveShellElement(ConnectionBadge, titleBar);
+            MoveShellElement(WindowControls, titleBar);
+            FadingHeader.Visibility = fading ? Visibility.Visible : Visibility.Collapsed;
+            ClassicHeader.Visibility = ClassicRail.Visibility = fading ? Visibility.Collapsed : Visibility.Visible;
+            FadingHeaderRow.Height = new GridLength(fading ? 60 : 0);
+            ClassicHeaderRow.Height = new GridLength(fading ? 0 : 43);
+            WorkspaceHero.Visibility = WorkspaceParticles.Visibility = fading ? Visibility.Visible : Visibility.Collapsed;
+            WorkspaceTitle.Text = fading ? "Решение задач" : "Прохождение заданий";
+            if (fading)
+            {
+                WorkspaceTitle.FontSize = 47;
+                WorkspaceTitle.FontWeight = FontWeights.ExtraBold;
+                WorkspaceTitle.TextWrapping = TextWrapping.Wrap;
+                RunCommands.MaxWidth = 373;
+                RunCommands.HorizontalAlignment = HorizontalAlignment.Left;
+                AutoRunButton.Width = 312;
+                AutoRunButton.Height = 51;
+                AutoRunButton.Margin = new Thickness(0, 0, 0, 9);
+                AutoRunButton.Background = (Brush)FindResource("FadingActionGradient");
+                AutoRunButton.BorderBrush = Brushes.Transparent;
+                AutoRunButton.Foreground = Brushes.Black;
+                AutoRunButton.Resources["AccentHoverBrush"] = Brushes.White;
+                AutoRunButton.Resources["AccentPressedBrush"] = Brushes.LightGray;
+                AutoRunButton.Effect = (System.Windows.Media.Effects.Effect)FindResource("FadingActionGlow");
+            }
+            else
+            {
+                WorkspaceTitle.ClearValue(TextBlock.FontSizeProperty);
+                WorkspaceTitle.ClearValue(TextBlock.FontWeightProperty);
+                WorkspaceTitle.ClearValue(TextBlock.TextWrappingProperty);
+                RunCommands.ClearValue(MaxWidthProperty);
+                RunCommands.ClearValue(HorizontalAlignmentProperty);
+                AutoRunButton.ClearValue(WidthProperty);
+                AutoRunButton.ClearValue(HeightProperty);
+                AutoRunButton.Margin = new Thickness(0, 0, 6, 3);
+                AutoRunButton.ClearValue(Control.BackgroundProperty);
+                AutoRunButton.ClearValue(Control.BorderBrushProperty);
+                AutoRunButton.ClearValue(Control.ForegroundProperty);
+                AutoRunButton.Resources.Remove("AccentHoverBrush");
+                AutoRunButton.Resources.Remove("AccentPressedBrush");
+                AutoRunButton.ClearValue(EffectProperty);
+            }
+            ShellFrame.CornerRadius = new CornerRadius(fading ? 16 : 0);
+            var chrome = System.Windows.Shell.WindowChrome.GetWindowChrome(this);
+            chrome.CaptionHeight = fading ? 60 : 43;
+            chrome.CornerRadius = ShellFrame.CornerRadius;
+            UpdateShellLayout(ActualWidth > 0 ? ActualWidth : Width);
+        }
+
+        private static void MoveShellElement(FrameworkElement element, Panel destination, int index = -1)
+        {
+            ((Panel)element.Parent).Children.Remove(element);
+            destination.Children.Insert(index < 0 ? destination.Children.Count : index, element);
         }
 
         private void TempSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -671,7 +756,10 @@ namespace YandexSolver
             string preview = string.IsNullOrEmpty(state.QuestionText)
                 ? "(текст задания не найден)"
                 : state.QuestionText;
-            string elements = state.IsImageChoice ? "Областей для выбора на картинке: " + state.Controls.Count : state.DragItems.Count > 0
+            if (state.IsProgramTask && !string.IsNullOrWhiteSpace(state.ProgramExample))
+                preview += "\r\n\r\nПример ввода:\r\n" + state.ProgramExample;
+            string elements = state.IsProgramTask ? state.Controls[0].Label :
+                state.IsImageChoice ? "Областей для выбора на картинке: " + state.Controls.Count : state.DragItems.Count > 0
                 ? (state.IsReorderList ? "Карточек для упорядочивания: " + state.DragItems.Count :
                     "Карточек для перетаскивания: " + state.DragItems.Count + " · Мест: " + state.DropTargets.Count)
                 : "Элементов ввода: " + state.Controls.Count;
@@ -817,14 +905,16 @@ namespace YandexSolver
             return await automation.ApplyAnswerJsonAsync(current, plan.Json, ct);
         }
 
-        private async Task<bool> ClickPlannedButtonAsync(LessonAutomation automation, string[] titles, CancellationToken ct)
+        private async Task<bool> ClickPlannedButtonAsync(LessonAutomation automation, string[] titles, CancellationToken ct,
+            PageTaskState expectedState = null)
         {
-            string title = await automation.FindButtonAsync(titles, ct);
+            int? contextId = expectedState == null ? null : expectedState.TargetContextId;
+            string title = await automation.FindButtonAsync(titles, ct, false, contextId);
             if (string.IsNullOrEmpty(title)) return false;
-            PageTaskState state = await ReadTaskStateAsync(automation, ct);
+            PageTaskState state = expectedState ?? await ReadTaskStateAsync(automation, ct);
             await ApproveAsync("Нажать кнопку «" + title + "». Другие действия не запланированы.", ct);
             await ValidatePlanAsync(automation, ActionPlan.GetFingerprint(state), ct);
-            if (!await automation.ClickButtonAsync(new[] { title }, ct))
+            if (!await automation.ClickButtonAsync(new[] { title }, ct, contextId))
                 throw new InvalidOperationException("Кнопка изменилась или больше недоступна. Действие отменено.");
             return true;
         }
@@ -918,6 +1008,8 @@ namespace YandexSolver
                     }
 
                     string taskHash = AnswerCache.ComputeTaskHash(state);
+                    if (state.IsProgramTask && string.IsNullOrWhiteSpace(state.QuestionText))
+                        throw new InvalidOperationException("Редактор найден, но условие задания не распознано.");
                     string cachedAnswer;
                     string answer;
                     string applied;
@@ -950,15 +1042,8 @@ namespace YandexSolver
                     applied = await ApplyPlannedAnswerAsync(automation, state, answer, _runCts.Token);
                     AppendLog("Применено: " + applied);
 
-                    if (state.HasSubmit)
-                    {
-                        if (_settings.SubmitDelayMs > 0)
-                        {
-                            await Task.Delay(_settings.SubmitDelayMs, _runCts.Token);
-                        }
-                        await ClickPlannedButtonAsync(automation, new[] { "ответить", "проверить" }, _runCts.Token);
+                    if (await SubmitAppliedAnswerAsync(automation, state, _runCts.Token))
                         AppendLog("Нажато «Ответить».");
-                    }
 
                     PageTaskState after = await WaitForVerdictAsync(automation, _runCts.Token);
                     UpdateTaskPreview(after);
@@ -978,11 +1063,7 @@ namespace YandexSolver
                         FinishModelRequest();
                         string retryApplied = await ApplyPlannedAnswerAsync(automation, after, answer, ct);
                         AppendLog("Повторный ответ: " + retryApplied);
-                        if (_settings.SubmitDelayMs > 0)
-                        {
-                            await Task.Delay(_settings.SubmitDelayMs, _runCts.Token);
-                        }
-                        await ClickPlannedButtonAsync(automation, new[] { "ответить", "проверить" }, _runCts.Token);
+                        await SubmitAppliedAnswerAsync(automation, after, _runCts.Token);
                         await Task.Delay(1600, _runCts.Token);
                         after = await ReadTaskStateAsync(automation, _runCts.Token);
                     }
@@ -991,6 +1072,12 @@ namespace YandexSolver
                     {
                         AppendLog(after.HasRetry ? "Ответ неверный (кнопка «Ещё раз»). Остановлено." : "Ответ неверный. Остановлено.");
                         break;
+                    }
+
+                    if (state.IsProgramTask && !after.IsCorrectBanner && !after.HasNext && !after.HasFinish)
+                    {
+                        SetStatus("Код отправлен. Итог проверки ещё не появился.", NeutralDot);
+                        return;
                     }
 
                     if (!after.IsErrorBanner && (after.IsCorrectBanner || after.HasNext || after.HasFinish))
@@ -1049,6 +1136,46 @@ namespace YandexSolver
                     _runCts = null;
                 }
             }
+        }
+
+        private async Task<bool> SubmitAppliedAnswerAsync(LessonAutomation automation, PageTaskState state, CancellationToken ct)
+        {
+            string[] submitTitles = { "ответить", "проверить" };
+            if (!state.IsProgramTask)
+            {
+                if (!state.HasSubmit) return false;
+                if (_settings.SubmitDelayMs > 0) await Task.Delay(_settings.SubmitDelayMs, ct);
+                return await ClickPlannedButtonAsync(automation, submitTitles, ct);
+            }
+
+            string[] runTitles = { "запустить", "запустить код", "запустить программу", "выполнить", "выполнить код", "выполнить программу" };
+            PageTaskState beforeRun = await ReadTaskStateAsync(automation, ct);
+            if (!beforeRun.IsProgramTask || !beforeRun.CanRunProgram ||
+                beforeRun.Url != state.Url || beforeRun.TargetContextId != state.TargetContextId ||
+                !await ClickPlannedButtonAsync(automation, runTitles, ct, beforeRun))
+                throw new InvalidOperationException("Не найдена доступная кнопка запуска программы.");
+
+            SetStatus("Проверяю программу на тестах...", LoadingDot);
+            AppendLog("Запущена проверка программы.");
+            for (int attempt = 0; attempt < 50; attempt++)
+            {
+                await Task.Delay(300, ct);
+                PageTaskState tested = await ReadTaskStateAsync(automation, ct);
+                if (tested.Url != beforeRun.Url)
+                    throw new InvalidOperationException("Страница изменилась во время проверки программы.");
+                if (!tested.IsProgramTask) continue;
+                if (tested.TargetContextId != beforeRun.TargetContextId ||
+                    tested.Markers[0].Selector != beforeRun.Markers[0].Selector ||
+                    tested.Controls[0].Value != beforeRun.Controls[0].Value)
+                    throw new InvalidOperationException("Редактор или код изменились во время проверки. Отправка остановлена.");
+                if (!tested.CanRunProgram) continue;
+                if (tested.ProgramTestsFailed)
+                    throw new InvalidOperationException("Программа не прошла тесты. Результаты доступны в браузере.");
+                if (tested.CanSubmitProgram && await ClickPlannedButtonAsync(automation, submitTitles, ct, tested))
+                    return true;
+            }
+
+            throw new InvalidOperationException("После проверки программы кнопка «Ответить» не стала доступна.");
         }
 
         private async Task<PageTaskState> WaitForVerdictAsync(LessonAutomation automation, CancellationToken ct)
@@ -1132,8 +1259,11 @@ namespace YandexSolver
             {
                 _latestRelease = null;
                 VersionText.Text = "Установлена: " + ReleaseClient.InstalledVersion.ToString(3) + " · Проверка не удалась";
-                ReleaseNotesBox.Text = "Не удалось получить релиз с GitHub. Проверьте подключение или повторите позже.";
-                AppendLog("Проверка обновления: " + exc.Message);
+                ReleaseNotesBox.Text = exc is ReleaseCheckException
+                    ? Redact(exc.Message)
+                    : "Не удалось получить релиз с GitHub. Подробности в журнале.";
+                AppendLog("Проверка обновления: " + exc.Message +
+                    (exc.InnerException == null ? string.Empty : " · " + exc.InnerException.GetBaseException().Message));
             }
             finally { CheckUpdatesButton.IsEnabled = true; }
         }

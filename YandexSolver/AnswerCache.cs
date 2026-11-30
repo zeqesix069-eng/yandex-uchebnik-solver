@@ -20,6 +20,7 @@ namespace YandexSolver
             foreach (TaskControl c in state.Controls)
             {
                 sb.Append(c.Kind).Append('|').AppendLine(c.Label);
+                if (state.IsProgramTask) sb.AppendLine(c.Value);
             }
             foreach (DragNode d in state.DragItems)
             {
